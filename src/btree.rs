@@ -206,6 +206,7 @@ impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
                         if i < path_len - 1 {
                             (search.pg_idx(), buf)
                         } else {
+                            // TODO: for exclusive desc insert index is wrong
                             (search.idx(), buf)
                         }
                     })
@@ -239,7 +240,7 @@ impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
         let key = KeyBuf::from(get_key_leaf(leaf.as_ref(), *leaf_idx));
         let value = get_value_leaf(leaf.as_ref(), *leaf_idx).with_page(leaf.as_ref());
 
-        if let Some((kind, stop_key)) = self.range.start(self.direction.clone()).key() {
+        if let Some((kind, stop_key)) = self.range.end(self.direction.clone()).key() {
             if self
                 .direction
                 .is_before(key.as_slice(), stop_key.as_slice())
@@ -280,7 +281,7 @@ impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
         self.stack
             .last()
             .map(|last| get_page_ptr(last.1.as_ref(), last.0))
-            .unwrap()
+            .unwrap_or_else(|| get_page_ptr(self.root, self.root_idx))
     }
 
     async fn step(&mut self) -> Result<()> {
