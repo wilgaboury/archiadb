@@ -2,6 +2,61 @@ use std::borrow::Borrow;
 
 use crate::util::{MAX_KEY_PATH_LEN, MAX_KEY_SIZE};
 
+#[derive(Debug, Clone, Hash)]
+pub(crate) struct KeyBuf {
+    buf: [u8; 255],
+    len: usize,
+}
+
+impl KeyBuf {
+    pub fn new() -> Self {
+        Self {
+            buf: [0u8; 255],
+            len: 0,
+        }
+    }
+
+    pub fn as_key(&self) -> &Key {
+        unsafe { &*(&self.buf[..self.len] as *const [u8] as *const Key) }
+    }
+}
+
+impl AsRef<[u8]> for KeyBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl AsMut<[u8]> for KeyBuf {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+}
+
+impl AsRef<Key> for KeyBuf {
+    fn as_ref(&self) -> &Key {
+        self.as_key()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(transparent)]
+pub(crate) struct Key {
+    data: [u8],
+}
+
+impl AsRef<Key> for Key {
+    fn as_ref(&self) -> &Key {
+        self
+    }
+}
+
+impl AsRef<[u8]> for Key {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 /// Simple encoding of a key path as a sequence of length-prefixed byte slices
 ///
 /// first byte is length

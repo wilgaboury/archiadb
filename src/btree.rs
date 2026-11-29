@@ -1,4 +1,5 @@
 use anyhow::{Ok, Result, bail};
+use rustix::ioctl::Direction;
 
 use crate::{
     bio::BlockIo,
@@ -9,6 +10,7 @@ use crate::{
         remaining_bytes, remove_at_inner, root_to_inner, search_inner, search_leaf, write_page_ptr,
     },
     flux::{Flux, FluxBuf},
+    key::KeyBuf,
     lalloc::{LallocCtx, lalloc},
     uint::{InPgIdx, PgIdx, PgIdxDisk},
     util::{ChecksumDisk, from_bytes, from_bytes_mut},
@@ -52,30 +54,169 @@ impl UpsertSplitResult2 {
 }
 
 #[derive(Debug)]
-pub(crate) enum BtreeGetResult {
-    Btree { pg_idx_1: PgIdx, pg_idx_2: PgIdx },
+pub(crate) enum BTreeGetResult {
+    BTree { pg_idx_1: PgIdx, pg_idx_2: PgIdx },
     ValueEmbedded { value_buf: [u8; 255], len: usize },
     ValueLinkedList { pg_idx: PgIdx, len: PgIdx },
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum ScanDirection {
     Ascending,
     Descending,
 }
 
-pub(crate) struct Scan<'a, B: BlockIo> {
-    direction: ScanDirection,
-    root: &'a [u8],
-    root_idx: InPgIdx,
-    state: Vec<(FluxBuf<B>, InPgIdx)>,
+impl ScanDirection {
+    pub(crate) fn step(&self, n: InPgIdx, len: InPgIdx) -> Option<InPgIdx> {
+        match self {
+            ScanDirection::Ascending => {
+                if n == len {
+                    None
+                } else {
+                    Some(n + 1)
+                }
+            }
+            ScanDirection::Descending => {
+                if n == 0 {
+                    None
+                } else {
+                    Some(n - 1)
+                }
+            }
+        }
+    }
 }
 
-impl<'a, B: BlockIo> Iterator for Scan<'a, B> {
-    type Item = BtreeGetResult;
+pub(crate) struct ScanRange {
+    start: Option<KeyBuf>,
+    end: Option<KeyBuf>,
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        let result = None;
-        result
+impl ScanRange {
+    pub(crate) fn all() -> Self {
+        Self {
+            start: None,
+            end: None,
+        }
+    }
+
+    pub(crate) fn range(mut start: KeyBuf, mut end: KeyBuf) -> Self {
+        if start.as_key() > end.as_key() {
+            std::mem::swap(&mut start, &mut end);
+        }
+
+        Self {
+            start: Some(start),
+            end: Some(end),
+        }
+    }
+
+    pub(crate) fn start_at(start: KeyBuf) -> Self {
+        Self {
+            start: Some(start),
+            end: None,
+        }
+    }
+
+    pub(crate) fn end_at(end: KeyBuf) -> Self {
+        Self {
+            start: None,
+            end: Some(end),
+        }
+    }
+
+    pub(crate) fn start(&self, direction: ScanDirection) -> &Option<KeyBuf> {
+        match direction {
+            ScanDirection::Ascending => &self.start,
+            ScanDirection::Descending => &self.end,
+        }
+    }
+
+    pub(crate) fn end(&self, direction: ScanDirection) -> &Option<KeyBuf> {
+        match direction {
+            ScanDirection::Ascending => &self.end,
+            ScanDirection::Descending => &self.start,
+        }
+    }
+}
+
+enum ScanState {
+    Start,
+    Iter,
+    End,
+}
+
+pub(crate) struct Scan<'a, 'b, B: BlockIo> {
+    direction: ScanDirection,
+    range: ScanRange,
+    root: &'a [u8],
+    flux: &'b Flux<B>,
+    root_idx: InPgIdx,
+    stack: Vec<(InPgIdx, FluxBuf<B>)>,
+    state: ScanState,
+}
+
+impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
+    pub(crate) fn new(
+        root: &'a [u8],
+        range: ScanRange,
+        direction: ScanDirection,
+        flux: &'b Flux<B>,
+    ) -> Self {
+        Self {
+            direction,
+            range,
+            root,
+            flux,
+            root_idx: 0,
+            stack: Vec::new(),
+            state: ScanState::Start,
+        }
+    }
+
+    async fn next(&mut self) -> Result<Option<BTreeGetResult>> {
+        if let ScanState::End = self.state {
+            return Ok(None);
+        } else if let ScanState::Start = self.state {
+            if let Some(key) = self.range.start(self.direction.clone()) {
+                let (root_search, path) = get_path(key.as_ref(), self.root, self.flux).await?;
+                self.root_idx = root_search.pg_idx();
+                let path_len = path.len();
+                self.stack = path
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (search, buf))| {
+                        if i < path_len - 1 {
+                            (search.pg_idx(), buf)
+                        } else {
+                            (search.idx(), buf)
+                        }
+                    })
+                    .collect();
+            } else {
+                todo!("implement")
+            };
+
+            self.state = ScanState::Iter;
+        }
+
+        todo!()
+    }
+
+    async fn step(&mut self) {
+        loop {
+            // TODO: should return if stack is empty
+            let last = self.stack.last_mut().unwrap();
+
+            let len = last.1.as_ref().header().len.get();
+            let next_idx = self.direction.step(last.0, len);
+
+            if let Some(idx) = next_idx {
+                todo!()
+            } else {
+                self.stack.pop();
+            }
+        }
     }
 }
 
@@ -83,7 +224,7 @@ async fn get<B: BlockIo>(
     key: &[u8],
     root: &[u8],
     flux: &Flux<B>,
-    ret: &mut Option<BtreeGetResult>,
+    ret: &mut Option<BTreeGetResult>,
 ) -> Result<()> {
     assert!(root.header().kind == BNodeKind::Root);
 
@@ -126,7 +267,7 @@ async fn get<B: BlockIo>(
 async fn get_path<B: BlockIo>(
     key: &[u8],
     root: &[u8],
-    flux: &mut Flux<B>,
+    flux: &Flux<B>,
 ) -> Result<(SearchResult, Vec<(SearchResult, FluxBuf<B>)>)> {
     assert!(root.header().kind == BNodeKind::Root);
 
@@ -498,7 +639,7 @@ mod tests {
     use crate::{
         bio::{BlockIo, BlockIoMemory, BlockIoRapidHash},
         bnode::{self, BNodeHeader, BNodeKind, BNodeRootHeader, LeafValue, LeafValueEncoded},
-        btree::{BtreeGetResult, delete, get, upsert},
+        btree::{BTreeGetResult, delete, get, upsert},
         defer::Defer,
         flux::Flux,
         test::{commit_btree_root, init_basic_mem_db, shuffle, validate_reachability_db},
@@ -669,7 +810,7 @@ mod tests {
             get(key, root, flux, &mut ret).await.unwrap();
 
             match ret {
-                Some(BtreeGetResult::ValueEmbedded {
+                Some(BTreeGetResult::ValueEmbedded {
                     value_buf: vbuf,
                     len,
                 }) => {
@@ -752,7 +893,7 @@ mod tests {
                 get(&key, ctx.root.buf_next.as_ref(), &mut flux, &mut get_result).await?;
 
                 if let Some(found) = &get_result {
-                    if let BtreeGetResult::ValueEmbedded { value_buf, len } = found {
+                    if let BTreeGetResult::ValueEmbedded { value_buf, len } = found {
                         assert_eq!(value, &value_buf[..*len])
                     } else {
                         panic!("value should be emdedded")
@@ -821,7 +962,7 @@ mod tests {
                 get(key, ctx.root.buf_next.as_ref(), &mut flux, &mut get_result).await?;
 
                 if let Some(found) = &get_result {
-                    if let BtreeGetResult::ValueEmbedded { value_buf, len } = found {
+                    if let BTreeGetResult::ValueEmbedded { value_buf, len } = found {
                         assert_eq!(value, &value_buf[..*len])
                     } else {
                         panic!("value should be emdedded")

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     bio::BlockIo,
     bll,
-    btree::BtreeGetResult,
+    btree::BTreeGetResult,
     const_assert,
     flux::{Flux, FluxBuf},
     lalloc::{Arena, LallocCtx},
@@ -638,13 +638,13 @@ impl LeafValueGetResult {
     }
 
     #[inline]
-    pub(crate) fn with_page<B: BlockIo>(&self, buf: FluxBuf<B>) -> BtreeGetResult {
+    pub(crate) fn with_page<B: BlockIo>(&self, buf: FluxBuf<B>) -> BTreeGetResult {
         match self {
-            LeafValueGetResult::Btree { pg_idx_1, pg_idx_2 } => BtreeGetResult::Btree {
+            LeafValueGetResult::Btree { pg_idx_1, pg_idx_2 } => BTreeGetResult::BTree {
                 pg_idx_1: *pg_idx_1,
                 pg_idx_2: *pg_idx_2,
             },
-            LeafValueGetResult::ValueEmbedded { loc, len } => BtreeGetResult::ValueEmbedded {
+            LeafValueGetResult::ValueEmbedded { loc, len } => BTreeGetResult::ValueEmbedded {
                 value_buf: {
                     let mut vbuf = [0u8; 255];
                     vbuf[..*len].copy_from_slice(&buf.as_ref()[*loc..*loc + *len]);
@@ -653,7 +653,7 @@ impl LeafValueGetResult {
                 len: *len,
             },
             LeafValueGetResult::ValueLinkedList { pg_idx, len } => {
-                BtreeGetResult::ValueLinkedList {
+                BTreeGetResult::ValueLinkedList {
                     pg_idx: *pg_idx,
                     len: *len,
                 }
