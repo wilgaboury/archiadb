@@ -1,5 +1,4 @@
 use anyhow::{Ok, Result, bail};
-use rustix::ioctl::Direction;
 
 use crate::{
     bio::BlockIo,
@@ -205,18 +204,23 @@ impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
 
     async fn step(&mut self) {
         loop {
-            // TODO: should return if stack is empty
-            let last = self.stack.last_mut().unwrap();
+            let (cur_idx, len) = self
+                .stack
+                .last_mut()
+                .map(|(idx, buf)| (idx, buf.as_ref().header().len.get()))
+                .unwrap_or_else(|| (&mut self.root_idx, self.root.header().len.get()));
 
-            let len = last.1.as_ref().header().len.get();
-            let next_idx = self.direction.step(last.0, len);
+            if let Some(next_idx) = self.direction.step(*cur_idx, len) {
+                *cur_idx = next_idx;
+                break;
+            }
 
-            if let Some(idx) = next_idx {
-                todo!()
-            } else {
-                self.stack.pop();
+            if self.stack.pop().is_none() {
+                return;
             }
         }
+
+        todo!("iterate down the tree till leaf")
     }
 }
 
