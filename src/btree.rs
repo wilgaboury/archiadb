@@ -8,6 +8,7 @@ use crate::{
         in_pg_len, in_pg_size_of, insert_at_inner, insert_at_leaf, insert_init_at_inner,
         remaining_bytes, remove_at_inner, root_to_inner, search_inner, search_leaf, write_page_ptr,
     },
+    btree::ScanBoundry::Open,
     flux::{Flux, FluxBuf},
     key::KeyBuf,
     lalloc::{LallocCtx, lalloc},
@@ -84,54 +85,71 @@ impl ScanDirection {
             }
         }
     }
+
+    pub(crate) fn node_idx_start(&self, len: InPgIdx) -> InPgIdx {
+        match self {
+            ScanDirection::Ascending => 0,
+            ScanDirection::Descending => len - 1,
+        }
+    }
+
+    pub(crate) fn is_before(&self, k1: &[u8], k2: &[u8]) -> bool {
+        match self {
+            ScanDirection::Ascending => k1 < k2,
+            ScanDirection::Descending => k1 > k2,
+        }
+    }
+}
+
+pub(crate) enum ScanBoundry {
+    Open,
+    Inclusive(KeyBuf),
+    Exclusive(KeyBuf),
+}
+
+pub(crate) enum ScanBoundryKeyKind {
+    Inclusive,
+    Exclusive,
+}
+
+impl ScanBoundry {
+    pub(crate) fn key(&self) -> Option<(ScanBoundryKeyKind, &KeyBuf)> {
+        match self {
+            Open => None,
+            ScanBoundry::Inclusive(key_buf) => Some((ScanBoundryKeyKind::Inclusive, key_buf)),
+            ScanBoundry::Exclusive(key_buf) => Some((ScanBoundryKeyKind::Exclusive, key_buf)),
+        }
+    }
 }
 
 pub(crate) struct ScanRange {
-    start: Option<KeyBuf>,
-    end: Option<KeyBuf>,
+    start: ScanBoundry,
+    end: ScanBoundry,
 }
 
 impl ScanRange {
     pub(crate) fn all() -> Self {
         Self {
-            start: None,
-            end: None,
+            start: Open,
+            end: Open,
         }
     }
 
-    pub(crate) fn range(mut start: KeyBuf, mut end: KeyBuf) -> Self {
-        if start.as_key() > end.as_key() {
-            std::mem::swap(&mut start, &mut end);
-        }
-
+    pub(crate) fn range(start: ScanBoundry, end: ScanBoundry) -> Self {
         Self {
-            start: Some(start),
-            end: Some(end),
+            start: start,
+            end: end,
         }
     }
 
-    pub(crate) fn start_at(start: KeyBuf) -> Self {
-        Self {
-            start: Some(start),
-            end: None,
-        }
-    }
-
-    pub(crate) fn end_at(end: KeyBuf) -> Self {
-        Self {
-            start: None,
-            end: Some(end),
-        }
-    }
-
-    pub(crate) fn start(&self, direction: ScanDirection) -> &Option<KeyBuf> {
+    pub(crate) fn start(&self, direction: ScanDirection) -> &ScanBoundry {
         match direction {
             ScanDirection::Ascending => &self.start,
             ScanDirection::Descending => &self.end,
         }
     }
 
-    pub(crate) fn end(&self, direction: ScanDirection) -> &Option<KeyBuf> {
+    pub(crate) fn end(&self, direction: ScanDirection) -> &ScanBoundry {
         match direction {
             ScanDirection::Ascending => &self.end,
             ScanDirection::Descending => &self.start,
@@ -173,11 +191,11 @@ impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
         }
     }
 
-    async fn next(&mut self) -> Result<Option<BTreeGetResult>> {
+    async fn next(&mut self) -> Result<Option<(KeyBuf, BTreeGetResult)>> {
         if let ScanState::End = self.state {
             return Ok(None);
         } else if let ScanState::Start = self.state {
-            if let Some(key) = self.range.start(self.direction.clone()) {
+            if let Some((kind, key)) = self.range.start(self.direction.clone()).key() {
                 let (root_search, path) = get_path(key.as_ref(), self.root, self.flux).await?;
                 self.root_idx = root_search.pg_idx();
                 let path_len = path.len();
@@ -192,17 +210,80 @@ impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
                         }
                     })
                     .collect();
+
+                if let ScanBoundryKeyKind::Exclusive = kind {
+                    let (leaf_idx, leaf) = self.stack.last().unwrap();
+                    let cur_key = get_key_leaf(leaf.as_ref(), *leaf_idx);
+                    if cur_key == key.as_slice() {
+                        self.step().await?;
+                    }
+                }
             } else {
-                todo!("implement")
+                let (root_idx, stack) =
+                    get_terminal_path(self.direction, self.root, self.flux).await?;
+
+                self.root_idx = root_idx;
+                self.stack = stack;
             };
 
             self.state = ScanState::Iter;
         }
 
-        todo!()
+        let maybe_leaf = self.stack.last_mut();
+        if maybe_leaf.is_none() {
+            self.state = ScanState::End;
+            return Ok(None);
+        }
+        let (leaf_idx, leaf) = maybe_leaf.unwrap();
+
+        let key = KeyBuf::from(get_key_leaf(leaf.as_ref(), *leaf_idx));
+        let value = get_value_leaf(leaf.as_ref(), *leaf_idx).with_page(leaf.as_ref());
+
+        if let Some((kind, stop_key)) = self.range.start(self.direction.clone()).key() {
+            if self
+                .direction
+                .is_before(key.as_slice(), stop_key.as_slice())
+            {
+                self.step().await?;
+            } else if key.as_slice() == stop_key.as_slice() {
+                match kind {
+                    ScanBoundryKeyKind::Inclusive => {
+                        self.stack.clear();
+                        self.state = ScanState::End;
+                    }
+                    ScanBoundryKeyKind::Exclusive => {
+                        self.stack.clear();
+                        self.state = ScanState::End;
+                        return Ok(None);
+                    }
+                }
+            } else {
+                self.stack.clear();
+                self.state = ScanState::End;
+                return Ok(None);
+            }
+        } else {
+            self.step().await?;
+        }
+
+        Ok(Some((key, value)))
     }
 
-    async fn step(&mut self) {
+    fn last_kind(&self) -> BNodeKind {
+        self.stack
+            .last()
+            .map(|last| last.1.as_ref().header().kind)
+            .unwrap_or(BNodeKind::Root)
+    }
+
+    fn next_child(&self) -> InPgIdx {
+        self.stack
+            .last()
+            .map(|last| get_page_ptr(last.1.as_ref(), last.0))
+            .unwrap()
+    }
+
+    async fn step(&mut self) -> Result<()> {
         loop {
             let (cur_idx, len) = self
                 .stack
@@ -216,11 +297,20 @@ impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
             }
 
             if self.stack.pop().is_none() {
-                return;
+                return Ok(());
             }
         }
 
-        todo!("iterate down the tree till leaf")
+        while self.last_kind() != BNodeKind::Leaf {
+            let next_child = self.next_child();
+            let buf = self.flux.read(next_child).await?;
+            let in_pg_idx = self
+                .direction
+                .node_idx_start(buf.as_ref().header().len.get());
+            self.stack.push((in_pg_idx, buf));
+        }
+
+        Ok(())
     }
 }
 
@@ -248,7 +338,7 @@ async fn get<B: BlockIo>(
                 let search = search_leaf(cur.as_ref(), key);
                 if let SearchResult::Exact(idx) = search {
                     let value = get_value_leaf(cur.as_ref(), idx);
-                    *ret = Some(value.with_page(cur));
+                    *ret = Some(value.with_page(cur.as_ref()));
                     return Ok(());
                 } else {
                     *ret = None;
@@ -263,6 +353,31 @@ async fn get<B: BlockIo>(
                     bail!("empty inner node")
                 };
                 cur = flux.read(child_pg_idx).await?;
+            }
+        }
+    }
+}
+
+async fn get_terminal_path<B: BlockIo>(
+    dir: ScanDirection,
+    root: &[u8],
+    flux: &Flux<B>,
+) -> Result<(InPgIdx, Vec<(InPgIdx, FluxBuf<B>)>)> {
+    let root_idx = dir.node_idx_start(from_bytes::<BNodeHeader>(root).len.get());
+    let mut cur = flux.read(get_page_ptr(root, root_idx)).await?;
+    let mut ret: Vec<(InPgIdx, FluxBuf<B>)> = Vec::new();
+
+    loop {
+        match cur.as_ref().header().kind {
+            BNodeKind::Leaf => {
+                let cur_idx = dir.node_idx_start(from_bytes::<BNodeHeader>(cur.as_ref()).len.get());
+                ret.push((cur_idx, cur));
+                return Ok((root_idx, ret));
+            }
+            BNodeKind::Root | BNodeKind::Inner => {
+                let cur_idx = dir.node_idx_start(from_bytes::<BNodeHeader>(cur.as_ref()).len.get());
+                let next = flux.read(get_page_ptr(cur.as_ref(), cur_idx)).await?;
+                ret.push((cur_idx, std::mem::replace(&mut cur, next)));
             }
         }
     }

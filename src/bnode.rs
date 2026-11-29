@@ -6,7 +6,7 @@ use crate::{
     bll,
     btree::BTreeGetResult,
     const_assert,
-    flux::{Flux, FluxBuf},
+    flux::Flux,
     lalloc::{Arena, LallocCtx},
     uint::{InPgIdx, InPgIdxDisk, PgIdx, PgIdxDisk, U24, U64},
     uring::MIN_PAGE_SIZE,
@@ -638,7 +638,7 @@ impl LeafValueGetResult {
     }
 
     #[inline]
-    pub(crate) fn with_page<B: BlockIo>(&self, buf: FluxBuf<B>) -> BTreeGetResult {
+    pub(crate) fn with_page(&self, buf: &[u8]) -> BTreeGetResult {
         match self {
             LeafValueGetResult::Btree { pg_idx_1, pg_idx_2 } => BTreeGetResult::BTree {
                 pg_idx_1: *pg_idx_1,

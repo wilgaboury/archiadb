@@ -16,8 +16,19 @@ impl KeyBuf {
         }
     }
 
+    pub fn from(buf: &[u8]) -> Self {
+        let mut ret = Self::new();
+        ret.buf[..buf.len()].copy_from_slice(buf);
+        ret.len = buf.len();
+        ret
+    }
+
     pub fn as_key(&self) -> &Key {
         unsafe { &*(&self.buf[..self.len] as *const [u8] as *const Key) }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
     }
 }
 
