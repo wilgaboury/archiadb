@@ -785,6 +785,7 @@ mod tests {
         btree::{BTreeGetResult, Scan, ScanBoundry, ScanDirection, ScanRange, delete, get, upsert},
         defer::Defer,
         flux::Flux,
+        key::{Key, KeyBuf},
         test::{commit_btree_root, init_basic_mem_db, shuffle, validate_reachability_db},
         uint::U64,
         uring::MIN_PAGE_SIZE,
@@ -1134,22 +1135,57 @@ mod tests {
             .collect()
     }
 
-    #[ignore]
     #[tokio::test]
     async fn scan_test() -> Result<()> {
         let bio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
         let defer = Defer::new();
         let mut test_ctx = init_basic_mem_db(&bio, 0, &defer).await?;
         let mut flux = Flux::new(bio.clone());
-        let mut buf = [0u8; size_of::<u64>()];
+        let mut buf: [u8; size_of::<u64>()];
+
+        fn int_to_key(i: u64) -> KeyBuf {
+            let buf: [u8; size_of::<u64>()];
+            buf = u64::to_be_bytes(i);
+            KeyBuf::from(&buf)
+        }
+
+        fn check_kv(i: u64, key: &KeyBuf, value: &BTreeGetResult) {
+            let buf: [u8; size_of::<u64>()];
+            buf = u64::to_be_bytes(i);
+            assert_eq!(&buf, key.as_slice());
+            if let BTreeGetResult::ValueEmbedded { value_buf, len } = value {
+                assert_eq!(buf[..], value_buf[..*len])
+            } else {
+                panic!("expected embedded value")
+            }
+        }
+
+        async fn scan_check<'a, 'b, B: BlockIo>(scan: &mut Scan<'a, 'b, B>, start: u64, end: u64) {
+            let mut i = start;
+            while let Some((key, value)) = scan.next().await.unwrap() {
+                check_kv(i, &key, &value);
+                match scan.direction {
+                    ScanDirection::Ascending => i += 2,
+                    ScanDirection::Descending => i -= 2,
+                }
+            }
+            match scan.direction {
+                ScanDirection::Ascending => assert_eq!(i, end + 2),
+                ScanDirection::Descending => assert_eq!(i, end - 2),
+            }
+        }
 
         {
             let mut ctx = test_ctx.ctx();
-            for i in 5..99996 {
-                from_bytes_mut::<U64>(&mut buf[..]).set(i);
+            let mut i = 4;
+            while i <= 20_000 {
+                buf = u64::to_be_bytes(i);
                 upsert(&buf, LeafValue::Value(&buf), &mut flux, &mut ctx).await?;
+                i += 2;
             }
         }
+
+        // ASCENDING
 
         {
             let mut scan = Scan::new(
@@ -1158,18 +1194,205 @@ mod tests {
                 ScanDirection::Ascending,
                 &flux,
             );
+            scan_check(&mut scan, 4, 20000).await;
+        }
 
-            let mut i = 5;
-            while let Some((k, v)) = scan.next().await? {
-                from_bytes_mut::<U64>(&mut buf[..]).set(i);
-                assert_eq!(&buf, k.as_slice());
-                if let BTreeGetResult::ValueEmbedded { value_buf, len } = v {
-                    assert_eq!(buf[..], value_buf[..len])
-                } else {
-                    panic!("expected embedded value")
-                }
-                i += 1;
-            }
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Inclusive(int_to_key(3)), ScanBoundry::Open),
+                ScanDirection::Ascending,
+                &flux,
+            );
+            scan_check(&mut scan, 4, 20000).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Inclusive(int_to_key(4)), ScanBoundry::Open),
+                ScanDirection::Ascending,
+                &flux,
+            );
+            scan_check(&mut scan, 4, 20000).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Exclusive(int_to_key(4)), ScanBoundry::Open),
+                ScanDirection::Ascending,
+                &flux,
+            );
+            scan_check(&mut scan, 6, 20000).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Inclusive(int_to_key(5)), ScanBoundry::Open),
+                ScanDirection::Ascending,
+                &flux,
+            );
+            scan_check(&mut scan, 6, 20000).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Exclusive(int_to_key(5)), ScanBoundry::Open),
+                ScanDirection::Ascending,
+                &flux,
+            );
+            scan_check(&mut scan, 6, 20000).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(
+                    ScanBoundry::Open,
+                    ScanBoundry::Inclusive(int_to_key(20_000)),
+                ),
+                ScanDirection::Ascending,
+                &flux,
+            );
+            scan_check(&mut scan, 4, 20000).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(
+                    ScanBoundry::Open,
+                    ScanBoundry::Exclusive(int_to_key(20_000)),
+                ),
+                ScanDirection::Ascending,
+                &flux,
+            );
+            scan_check(&mut scan, 4, 19998).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(19999))),
+                ScanDirection::Ascending,
+                &flux,
+            );
+            scan_check(&mut scan, 4, 19998).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Open, ScanBoundry::Exclusive(int_to_key(19999))),
+                ScanDirection::Ascending,
+                &flux,
+            );
+            scan_check(&mut scan, 4, 19998).await;
+        }
+
+        // DECENDING
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Open, ScanBoundry::Open),
+                ScanDirection::Descending,
+                &flux,
+            );
+            scan_check(&mut scan, 20000, 4).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(20001))),
+                ScanDirection::Descending,
+                &flux,
+            );
+            scan_check(&mut scan, 20000, 4).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(20000))),
+                ScanDirection::Descending,
+                &flux,
+            );
+            scan_check(&mut scan, 20000, 4).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Open, ScanBoundry::Exclusive(int_to_key(20000))),
+                ScanDirection::Descending,
+                &flux,
+            );
+            scan_check(&mut scan, 19998, 4).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(19999))),
+                ScanDirection::Descending,
+                &flux,
+            );
+            scan_check(&mut scan, 19998, 4).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Open, ScanBoundry::Exclusive(int_to_key(19999))),
+                ScanDirection::Descending,
+                &flux,
+            );
+            scan_check(&mut scan, 19998, 4).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Inclusive(int_to_key(4)), ScanBoundry::Open),
+                ScanDirection::Descending,
+                &flux,
+            );
+            scan_check(&mut scan, 20000, 4).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Exclusive(int_to_key(4)), ScanBoundry::Open),
+                ScanDirection::Descending,
+                &flux,
+            );
+            scan_check(&mut scan, 20000, 6).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Inclusive(int_to_key(5)), ScanBoundry::Open),
+                ScanDirection::Descending,
+                &flux,
+            );
+            scan_check(&mut scan, 20000, 6).await;
+        }
+
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Exclusive(int_to_key(5)), ScanBoundry::Open),
+                ScanDirection::Descending,
+                &flux,
+            );
+            scan_check(&mut scan, 20000, 6).await;
         }
 
         Ok(())
