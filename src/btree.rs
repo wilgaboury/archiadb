@@ -8,7 +8,7 @@ use crate::{
         in_pg_len, in_pg_size_of, insert_at_inner, insert_at_leaf, insert_init_at_inner,
         remaining_bytes, remove_at_inner, root_to_inner, search_inner, search_leaf, write_page_ptr,
     },
-    btree::ScanBoundry::Open,
+    btree::{ScanBoundry::Open, ScanState::End},
     flux::{Flux, FluxBuf},
     key::KeyBuf,
     lalloc::{LallocCtx, lalloc},
@@ -60,7 +60,7 @@ pub(crate) enum BTreeGetResult {
     ValueLinkedList { pg_idx: PgIdx, len: PgIdx },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanDirection {
     Ascending,
     Descending,
@@ -68,9 +68,13 @@ pub(crate) enum ScanDirection {
 
 impl ScanDirection {
     pub(crate) fn step(&self, n: InPgIdx, len: InPgIdx) -> Option<InPgIdx> {
+        if len == 0 {
+            return None;
+        }
+
         match self {
             ScanDirection::Ascending => {
-                if n == len {
+                if n == len - 1 {
                     None
                 } else {
                     Some(n + 1)
@@ -107,6 +111,7 @@ pub(crate) enum ScanBoundry {
     Exclusive(KeyBuf),
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ScanBoundryKeyKind {
     Inclusive,
     Exclusive,
@@ -204,18 +209,36 @@ impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
                     .enumerate()
                     .map(|(i, (search, buf))| {
                         if i < path_len - 1 {
+                            // inner
                             (search.pg_idx(), buf)
                         } else {
-                            // TODO: for exclusive desc insert index is wrong
-                            (search.idx(), buf)
+                            // leaf
+                            let idx = search.idx();
+                            if idx > 0
+                                && self.direction == ScanDirection::Descending
+                                && matches!(search, SearchResult::Insert(_))
+                                || (idx == buf.as_ref().header().len.get()
+                                    && matches!(search, SearchResult::Insert(_)))
+                            {
+                                (idx - 1, buf)
+                            } else {
+                                (idx, buf)
+                            }
                         }
                     })
                     .collect();
 
+                let (leaf_idx, leaf) = self.stack.last().unwrap();
+                let cur_key = get_key_leaf(leaf.as_ref(), *leaf_idx);
+
+                if self.direction.is_before(cur_key, key.as_slice()) {
+                    self.stack.clear();
+                    self.state = End;
+                    return Ok(None);
+                }
+
                 if let ScanBoundryKeyKind::Exclusive = kind {
-                    let (leaf_idx, leaf) = self.stack.last().unwrap();
-                    let cur_key = get_key_leaf(leaf.as_ref(), *leaf_idx);
-                    if cur_key == key.as_slice() {
+                    if !self.direction.is_before(key.as_slice(), cur_key) {
                         self.step().await?;
                     }
                 }
@@ -396,7 +419,7 @@ async fn get_path<B: BlockIo>(
         let child_pg_idx = if root.header().len() > 0 {
             get_page_ptr(root, search.pg_idx())
         } else {
-            bail!("empty root node")
+            return Ok((SearchResult::Insert(0), Vec::new()));
         };
         (search, flux.read(child_pg_idx).await?)
     };
@@ -759,10 +782,11 @@ mod tests {
     use crate::{
         bio::{BlockIo, BlockIoMemory, BlockIoRapidHash},
         bnode::{self, BNodeHeader, BNodeKind, BNodeRootHeader, LeafValue, LeafValueEncoded},
-        btree::{BTreeGetResult, delete, get, upsert},
+        btree::{BTreeGetResult, Scan, delete, get, upsert},
         defer::Defer,
         flux::Flux,
         test::{commit_btree_root, init_basic_mem_db, shuffle, validate_reachability_db},
+        uint::U64,
         uring::MIN_PAGE_SIZE,
         util::from_bytes_mut,
     };
@@ -1108,5 +1132,26 @@ mod tests {
         (0..rng.gen_range(0..256))
             .map(|_| CHARSET[rng.gen_range(0..CHARSET.len())])
             .collect()
+    }
+
+    #[tokio::test]
+    async fn scan_test() -> Result<()> {
+        let bio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
+        let defer = Defer::new();
+        let mut test_ctx = init_basic_mem_db(&bio, 0, &defer).await?;
+        let mut flux = Flux::new(bio.clone());
+
+        {
+            let mut ctx = test_ctx.ctx();
+            let mut buf = [0u8; size_of::<u64>()];
+            for i in 5..99996 {
+                from_bytes_mut::<U64>(&mut buf[..]).set(i);
+                upsert(&buf, LeafValue::Value(&buf), &mut flux, &mut ctx).await?;
+            }
+        }
+
+        // TODO: implement checks
+
+        Ok(())
     }
 }
