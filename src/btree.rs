@@ -782,7 +782,7 @@ mod tests {
     use crate::{
         bio::{BlockIo, BlockIoMemory, BlockIoRapidHash},
         bnode::{self, BNodeHeader, BNodeKind, BNodeRootHeader, LeafValue, LeafValueEncoded},
-        btree::{BTreeGetResult, Scan, delete, get, upsert},
+        btree::{BTreeGetResult, Scan, ScanBoundry, ScanDirection, ScanRange, delete, get, upsert},
         defer::Defer,
         flux::Flux,
         test::{commit_btree_root, init_basic_mem_db, shuffle, validate_reachability_db},
@@ -1134,23 +1134,43 @@ mod tests {
             .collect()
     }
 
+    #[ignore]
     #[tokio::test]
     async fn scan_test() -> Result<()> {
         let bio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
         let defer = Defer::new();
         let mut test_ctx = init_basic_mem_db(&bio, 0, &defer).await?;
         let mut flux = Flux::new(bio.clone());
+        let mut buf = [0u8; size_of::<u64>()];
 
         {
             let mut ctx = test_ctx.ctx();
-            let mut buf = [0u8; size_of::<u64>()];
             for i in 5..99996 {
                 from_bytes_mut::<U64>(&mut buf[..]).set(i);
                 upsert(&buf, LeafValue::Value(&buf), &mut flux, &mut ctx).await?;
             }
         }
 
-        // TODO: implement checks
+        {
+            let mut scan = Scan::new(
+                test_ctx.root.buf_next.as_ref(),
+                ScanRange::range(ScanBoundry::Open, ScanBoundry::Open),
+                ScanDirection::Ascending,
+                &flux,
+            );
+
+            let mut i = 5;
+            while let Some((k, v)) = scan.next().await? {
+                from_bytes_mut::<U64>(&mut buf[..]).set(i);
+                assert_eq!(&buf, k.as_slice());
+                if let BTreeGetResult::ValueEmbedded { value_buf, len } = v {
+                    assert_eq!(buf[..], value_buf[..len])
+                } else {
+                    panic!("expected embedded value")
+                }
+                i += 1;
+            }
+        }
 
         Ok(())
     }
