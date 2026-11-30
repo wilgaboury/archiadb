@@ -785,9 +785,8 @@ mod tests {
         btree::{BTreeGetResult, Scan, ScanBoundry, ScanDirection, ScanRange, delete, get, upsert},
         defer::Defer,
         flux::Flux,
-        key::{Key, KeyBuf},
+        key::KeyBuf,
         test::{commit_btree_root, init_basic_mem_db, shuffle, validate_reachability_db},
-        uint::U64,
         uring::MIN_PAGE_SIZE,
         util::from_bytes_mut,
     };

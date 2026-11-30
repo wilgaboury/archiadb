@@ -18,13 +18,13 @@ impl KeyBuf {
 
     pub fn from(buf: &[u8]) -> Self {
         let mut ret = Self::new();
-        ret.buf[..buf.len()].copy_from_slice(buf);
-        ret.len = buf.len();
+        ret.set(buf);
         ret
     }
 
-    pub fn as_key(&self) -> &Key {
-        unsafe { &*(&self.buf[..self.len] as *const [u8] as *const Key) }
+    pub fn set(&mut self, buf: &[u8]) {
+        self.buf[..buf.len()].copy_from_slice(buf);
+        self.len = buf.len();
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -41,30 +41,6 @@ impl AsRef<[u8]> for KeyBuf {
 impl AsMut<[u8]> for KeyBuf {
     fn as_mut(&mut self) -> &mut [u8] {
         &mut self.buf[..self.len]
-    }
-}
-
-impl AsRef<Key> for KeyBuf {
-    fn as_ref(&self) -> &Key {
-        self.as_key()
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(transparent)]
-pub(crate) struct Key {
-    data: [u8],
-}
-
-impl AsRef<Key> for Key {
-    fn as_ref(&self) -> &Key {
-        self
-    }
-}
-
-impl AsRef<[u8]> for Key {
-    fn as_ref(&self) -> &[u8] {
-        &self.data
     }
 }
 
