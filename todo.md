@@ -1,3 +1,5 @@
+Fix file creation for db, as it should be atomic. Currently, creates empty file then fills it's metadata non-atomically. Create tmp file, rename, fsync, then fsync parent dir.
+
 Relpace root info hashmap with key trie. Reason being that delete needs to modify the map, but we cannot hold mutable reference to entry and a separate mutable reference to the map. If we use a trie, it is organized hierarchically and we can just hold a mutable reference to the node and control contents under it.
 
 Add galloc tmp arena in reachability analysis
