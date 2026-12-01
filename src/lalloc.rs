@@ -222,7 +222,7 @@ pub(crate) struct LallocCtx<'a, 'd, B: BlockIo> {
     pub(crate) meta: &'a MetaHandler,
     pub(crate) bio: &'a B,
     pub(crate) defer_guard: &'a mut DeferGuard<'d>,
-    pub(crate) root: &'a mut BRootInfo<B>,
+    pub(crate) root: &'a mut BRootInfo,
 }
 
 impl<'a, 'd, B: BlockIo> LallocCtx<'a, 'd, B> {
@@ -350,10 +350,7 @@ pub(crate) fn next_arena_len(prev: PgIdx) -> PgIdx {
 }
 
 // for simplicity this makes no attempt to compact the previous head node
-pub(crate) async fn encode_arena_and_sync<B: BlockIo>(
-    bio: &B,
-    root: &mut BRootInfo<B>,
-) -> Result<()> {
+pub(crate) async fn encode_arena_and_sync<B: BlockIo>(bio: &B, root: &mut BRootInfo) -> Result<()> {
     let header = from_bytes_mut::<BNodeRootHeader>(root.buf_cur.as_mut());
     assert_eq!(header.arena.next.get(), root.lalloc.orig_next);
 

@@ -133,12 +133,10 @@ pub(crate) struct ScanRange {
 }
 
 impl ScanRange {
-    pub(crate) fn all() -> Self {
-        Self {
-            start: Open,
-            end: Open,
-        }
-    }
+    pub(crate) const ALL: ScanRange = Self {
+        start: Open,
+        end: Open,
+    };
 
     pub(crate) fn range(start: ScanBoundry, end: ScanBoundry) -> Self {
         Self {
@@ -692,7 +690,27 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
             pg_idx_1: _,
             pg_idx_2: _,
         } => {
-            todo!("this is going to suck to implement")
+            let key = get_key_leaf(leaf_buf, idx);
+
+            let mut path = ctx.root.path.clone();
+            path.push(key);
+
+            let root = ctx.root.buf_next.as_ref().to_owned();
+            let mut scan = Scan::new(&root, ScanRange::ALL, ScanDirection::Ascending, flux);
+
+            while let Some((key, value)) = scan.next().await? {
+                if let BTreeGetResult::BTree {
+                    pg_idx_1: _,
+                    pg_idx_2: _,
+                } = value
+                {
+                    path.push(key.as_slice());
+
+                    path.pop();
+                }
+            }
+
+            todo!("this is going to suck to implement");
         }
         LeafValueGetResult::ValueEmbedded { loc: _, len: _ } => {
             // no-op

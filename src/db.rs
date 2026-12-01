@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use bon::bon;
@@ -159,29 +159,31 @@ impl<'a, B: BlockIo> TxnBuilder<'a, B> {
             free: Vec::new(),
             ops: self.ops,
             flux: Flux::new(self.db.bio.clone()),
-            roots: HashMap::new(),
+            roots: BTreeMap::new(),
         }
     }
 }
 
-pub(crate) struct BRootInfo<B: BlockIo> {
+pub(crate) struct BRootInfo {
+    pub(crate) path: KeyPathBuf, // duplicating data, for fun and not for profit :/
     pub(crate) fb: FrontBack,
-    pub(crate) buf_next: B::Buf,
+    pub(crate) buf_next: Box<[u8]>,
     pub(crate) buf_cur: Box<[u8]>,
     pub(crate) lalloc: Lalloc,
 }
 
-impl<B: BlockIo> BRootInfo<B> {
-    pub fn new(fb: FrontBack, cur: B::Buf) -> Self {
-        let mut buf_cur = vec![0; cur.as_ref().len()].into_boxed_slice();
-        buf_cur.copy_from_slice(cur.as_ref());
+impl BRootInfo {
+    pub fn new(path: KeyPathBuf, fb: FrontBack, root: &[u8]) -> Self {
+        let mut buf = vec![0; root.as_ref().len()].into_boxed_slice();
+        buf.copy_from_slice(root.as_ref());
 
-        let arena = from_bytes::<BNodeRootHeader>(cur.as_ref()).arena.to_mem();
+        let arena = from_bytes::<BNodeRootHeader>(root.as_ref()).arena.to_mem();
 
         Self {
+            path,
             fb,
-            buf_next: cur,
-            buf_cur,
+            buf_next: buf.clone(),
+            buf_cur: buf,
             lalloc: Lalloc::new(arena),
         }
     }
@@ -195,14 +197,11 @@ pub struct Txn<'a, B: BlockIo> {
     pub(crate) free: Vec<u64>,
     pub(crate) ops: KeyTrie<LockType>,
     pub(crate) flux: Flux<B>,
-    pub(crate) roots: HashMap<KeyPathBuf, BRootInfo<B>>,
+    pub(crate) roots: BTreeMap<KeyPathBuf, BRootInfo>,
 }
 
 impl<'a, B: BlockIo> Txn<'a, B> {
-    pub(crate) fn to_lalloc_ctx<'b>(
-        &'b mut self,
-        root: &'b mut BRootInfo<B>,
-    ) -> LallocCtx<'b, 'a, B> {
+    pub(crate) fn to_lalloc_ctx<'b>(&'b mut self, root: &'b mut BRootInfo) -> LallocCtx<'b, 'a, B> {
         LallocCtx {
             galloc: &self.db.galloc,
             meta: &self.db.meta,
@@ -214,7 +213,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
 
     pub(crate) fn to_lalloc_ctx_and_flux<'b>(
         &'b mut self,
-        root: &'b mut BRootInfo<B>,
+        root: &'b mut BRootInfo,
     ) -> (LallocCtx<'b, 'a, B>, &'b mut Flux<B>) {
         (
             LallocCtx {
@@ -228,7 +227,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         )
     }
 
-    pub(crate) async fn create_root_root_info(&mut self) -> Result<BRootInfo<B>> {
+    pub(crate) async fn create_root_root_info(&mut self) -> Result<BRootInfo> {
         self.create_root_info(key_path![], self.db.meta.root1(), self.db.meta.root2())
             .await
     }
@@ -238,11 +237,11 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         key: &KeyPath,
         pg_idx_1: PgIdx,
         pg_idx_2: PgIdx,
-    ) -> Result<BRootInfo<B>> {
+    ) -> Result<BRootInfo> {
         let (pg_idx_1, pg1, pg_idx_2, _pg2) =
             read_root_w_retry(self.db, key, pg_idx_1, pg_idx_2, Duration::from_secs(1)).await?;
         let fb = FrontBack::new(pg_idx_1, pg_idx_2);
-        Ok(BRootInfo::new(fb, pg1))
+        Ok(BRootInfo::new(key_path![].to_owned(), fb, pg1.as_ref()))
     }
 
     pub(crate) async fn traverse_to(&self, key: &KeyPath) -> Result<(PgIdx, PgIdx)> {

@@ -18,6 +18,7 @@ use crate::{
     file::DbFile,
     flux::Flux,
     galloc::Galloc,
+    key_path,
     lalloc::{Arena, FreeListHeader, LallocCtx, idxs_per_fl_page, read_fl_idx, write_fl_and_reset},
     meta::{Meta, MetaHandler},
     uint::{PgIdx, PgIdxDisk},
@@ -184,7 +185,7 @@ pub(crate) struct TestLallocCtx<'d, B: BlockIo> {
     pub(crate) meta: MetaHandler,
     pub(crate) bio: B,
     pub(crate) defer_guard: DeferGuard<'d>,
-    pub(crate) root: BRootInfo<B>,
+    pub(crate) root: BRootInfo,
 }
 
 impl<'d, B: BlockIo> TestLallocCtx<'d, B> {
@@ -246,7 +247,11 @@ pub(crate) async fn init_basic_mem_db<'a, B: BlockIo>(
         meta: MetaHandler::from_bio(bio).await?,
         bio: bio.clone(),
         defer_guard: defer.begin(),
-        root: BRootInfo::new(FrontBack::new(2, 3), root_buf),
+        root: BRootInfo::new(
+            key_path![].to_owned(),
+            FrontBack::new(2, 3),
+            root_buf.as_ref(),
+        ),
     })
 }
 
