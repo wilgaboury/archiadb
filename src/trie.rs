@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
-    key::{KeyPath, KeyPathBuf},
+    key::{self, KeyPath, KeyPathBuf},
     lock::LockType,
 };
 
@@ -26,18 +26,19 @@ impl<T> KeyTrie<T> {
     }
 
     fn get(&self, key_path: &KeyPath) -> Option<&KeyTrieNode<T>> {
-        key_path
-            .into_iter()
-            .try_fold(self.root.as_ref()?, |node, key| node.children.get(key))
+        self.root.as_ref()?.get(key_path)
     }
 
     fn get_mut(&mut self, key_path: &KeyPath) -> Option<&mut KeyTrieNode<T>> {
-        key_path
-            .into_iter()
-            .try_fold(self.root.as_mut()?, |node, key| node.children.get_mut(key))
+        self.root.as_mut()?.get_mut(key_path)
     }
 
-    pub fn upsert<F: Fn() -> T>(&mut self, path: &KeyPath, value_inter: F, value: T) -> Result<()> {
+    pub fn insert<F: FnMut() -> T>(
+        &mut self,
+        path: &KeyPath,
+        mut value_inter: F,
+        value: T,
+    ) -> Result<()> {
         let node = match self.root.as_mut() {
             Some(node) => node,
             None => {
@@ -51,9 +52,28 @@ impl<T> KeyTrie<T> {
             }
         };
 
-        node.upsert(path, value_inter, value)?;
+        node.insert(path, value_inter, value)?;
 
         Ok(())
+    }
+
+    pub fn remove<F: Fn(&T) -> bool>(
+        &mut self,
+        key_path: &KeyPath,
+        should_prune: &F,
+    ) -> Option<KeyTrieNode<T>> {
+        if key_path.len() == 0 {
+            self.root.take()
+        } else {
+            let root = self.root.as_mut()?;
+            let (removed, continue_prune) =
+                root.remove_iter(&mut key_path.into_iter().peekable(), should_prune)?;
+            let prune = continue_prune && root.children.is_empty() && should_prune(root.value());
+            if prune {
+                self.root.take();
+            }
+            Some(removed)
+        }
     }
 
     // TODO: this is super useless, we have keys, tree lca is overkill
@@ -219,7 +239,12 @@ impl<T> KeyTrieNode<T> {
             .try_fold(self, |node, key| node.children.get_mut(key))
     }
 
-    pub fn upsert<F: Fn() -> T>(&mut self, path: &KeyPath, value_inter: F, value: T) -> Result<()> {
+    pub(crate) fn insert<F: FnMut() -> T>(
+        &mut self,
+        path: &KeyPath,
+        mut value_inter: F,
+        value: T,
+    ) -> Result<()> {
         let mut node = self;
         let mut iter = path.into_iter().peekable();
         while let Some(key) = iter.next() {
@@ -243,6 +268,41 @@ impl<T> KeyTrieNode<T> {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn remove<F: Fn(&T) -> bool>(
+        &mut self,
+        key_path: &KeyPath,
+        should_prune: &F,
+    ) -> Option<KeyTrieNode<T>> {
+        self.remove_iter(&mut key_path.into_iter().peekable(), should_prune)
+            .map(|(n, _p)| n)
+    }
+
+    fn remove_iter<I, F>(
+        &mut self,
+        iter: &mut std::iter::Peekable<I>,
+        should_prune: &F,
+    ) -> Option<(KeyTrieNode<T>, bool /* continue prune */)>
+    where
+        I: Iterator,
+        I::Item: AsRef<[u8]>,
+        F: Fn(&T) -> bool,
+    {
+        let key = iter.next()?;
+        if iter.peek().is_none() {
+            return self.children.remove(key.as_ref()).map(|n| (n, true));
+        }
+
+        let child = self.children.get_mut(key.as_ref())?;
+        let (removed, continue_prune) = Self::remove_iter(&mut *child, iter, should_prune)?;
+        let prune = continue_prune && child.children.is_empty() && should_prune(child.value());
+        if prune {
+            self.children.remove(key.as_ref());
+            Some((removed, true))
+        } else {
+            Some((removed, false))
+        }
     }
 
     fn find_dfs_dirty_first_last<F: Fn(&T) -> bool>(
@@ -547,10 +607,10 @@ mod tests {
     fn test_lca() -> Result<()> {
         let mut trie = KeyTrie::new();
 
-        trie.upsert(key_path![b"1", b"2", b"4"], || false, false)?;
-        trie.upsert(key_path![b"1", b"2", b"5"], || false, false)?;
-        trie.upsert(key_path![b"1", b"3", b"6"], || false, false)?;
-        trie.upsert(key_path![b"1", b"3", b"7"], || false, false)?;
+        trie.insert(key_path![b"1", b"2", b"4"], || false, false)?;
+        trie.insert(key_path![b"1", b"2", b"5"], || false, false)?;
+        trie.insert(key_path![b"1", b"3", b"6"], || false, false)?;
+        trie.insert(key_path![b"1", b"3", b"7"], || false, false)?;
 
         *trie
             .get_mut(key_path![b"1", b"2", b"4"])
@@ -583,7 +643,7 @@ mod tests {
 
         assert_eq!(key_path![b"1"], trie.lca(|v| *v).unwrap().as_path());
 
-        trie.upsert(key_path![b"8"], || false, false)?;
+        trie.insert(key_path![b"8"], || false, false)?;
         *trie.get_mut(key_path![b"8"]).unwrap().value_mut() = true;
 
         assert_eq!(key_path![], trie.lca(|v| *v).unwrap().as_path());
