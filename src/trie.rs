@@ -17,7 +17,7 @@ pub(crate) struct KeyTrie<T> {
 
 pub(crate) struct KeyTrieNode<T> {
     value: T,
-    children: BTreeMap<Vec<u8>, KeyTrieNode<T>>,
+    children: BTreeMap<Box<[u8]>, KeyTrieNode<T>>,
 }
 
 impl<T> KeyTrie<T> {
@@ -25,8 +25,20 @@ impl<T> KeyTrie<T> {
         Self { root: None }
     }
 
+    fn get(&self, key_path: &KeyPath) -> Option<&KeyTrieNode<T>> {
+        key_path
+            .into_iter()
+            .try_fold(self.root.as_ref()?, |node, key| node.children.get(key))
+    }
+
+    fn get_mut(&mut self, key_path: &KeyPath) -> Option<&mut KeyTrieNode<T>> {
+        key_path
+            .into_iter()
+            .try_fold(self.root.as_mut()?, |node, key| node.children.get_mut(key))
+    }
+
     pub fn upsert<F: Fn() -> T>(&mut self, path: &KeyPath, value_inter: F, value: T) -> Result<()> {
-        let mut node = match self.root.as_mut() {
+        let node = match self.root.as_mut() {
             Some(node) => node,
             None => {
                 if path.len() > 0 {
@@ -39,59 +51,9 @@ impl<T> KeyTrie<T> {
             }
         };
 
-        let mut iter = path.into_iter().peekable();
-        while let Some(key) = iter.next() {
-            if iter.peek().is_some() {
-                if !node.children.contains_key(key) {
-                    node.children
-                        .insert(key.to_vec(), KeyTrieNode::new(value_inter()));
-                }
-            } else {
-                if node.children.contains_key(key) {
-                    node.children.get_mut(key).unwrap().value = value;
-                } else {
-                    node.children.insert(key.to_vec(), KeyTrieNode::new(value));
-                }
-                break;
-            }
-            node = node.children.get_mut(key).unwrap()
-        }
+        node.upsert(path, value_inter, value)?;
 
         Ok(())
-    }
-
-    fn get(&mut self, key_path: &KeyPath) -> Option<&T> {
-        let mut node = match self.root.as_ref() {
-            Some(node) => node,
-            None => return None,
-        };
-
-        for key in key_path.into_iter() {
-            if let Some(next_node) = node.children.get(key) {
-                node = next_node;
-            } else {
-                return None;
-            }
-        }
-
-        Some(&node.value)
-    }
-
-    fn get_mut(&mut self, key_path: &KeyPath) -> Option<&mut T> {
-        let mut node = match self.root.as_mut() {
-            Some(node) => node,
-            None => return None,
-        };
-
-        for key in key_path.into_iter() {
-            if let Some(next_node) = node.children.get_mut(key) {
-                node = next_node;
-            } else {
-                return None;
-            }
-        }
-
-        Some(&mut node.value)
     }
 
     // TODO: this is super useless, we have keys, tree lca is overkill
@@ -173,8 +135,10 @@ impl KeyTrie<LockType> {
                     .context("incompatible lock types")?;
                 next
             } else {
-                node.children
-                    .insert(key.to_vec(), KeyTrieNode::new(next_lock_type));
+                node.children.insert(
+                    key.to_vec().into_boxed_slice(),
+                    KeyTrieNode::new(next_lock_type),
+                );
                 node.children.get_mut(key).unwrap()
             }
         }
@@ -233,6 +197,52 @@ impl<T> KeyTrieNode<T> {
             value,
             children: BTreeMap::new(),
         }
+    }
+
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+
+    pub fn value_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+
+    fn get(&self, key_path: &KeyPath) -> Option<&KeyTrieNode<T>> {
+        key_path
+            .into_iter()
+            .try_fold(self, |node, key| node.children.get(key))
+    }
+
+    fn get_mut(&mut self, key_path: &KeyPath) -> Option<&mut KeyTrieNode<T>> {
+        key_path
+            .into_iter()
+            .try_fold(self, |node, key| node.children.get_mut(key))
+    }
+
+    pub fn upsert<F: Fn() -> T>(&mut self, path: &KeyPath, value_inter: F, value: T) -> Result<()> {
+        let mut node = self;
+        let mut iter = path.into_iter().peekable();
+        while let Some(key) = iter.next() {
+            if iter.peek().is_some() {
+                if !node.children.contains_key(key) {
+                    node.children.insert(
+                        key.to_vec().into_boxed_slice(),
+                        KeyTrieNode::new(value_inter()),
+                    );
+                }
+            } else {
+                if node.children.contains_key(key) {
+                    node.children.get_mut(key).unwrap().value = value;
+                } else {
+                    node.children
+                        .insert(key.to_vec().into_boxed_slice(), KeyTrieNode::new(value));
+                }
+                break;
+            }
+            node = node.children.get_mut(key).unwrap()
+        }
+
+        Ok(())
     }
 
     fn find_dfs_dirty_first_last<F: Fn(&T) -> bool>(
@@ -486,16 +496,16 @@ mod tests {
 
         {
             let lock_type = trie.get(key_path![b"read"]).unwrap();
-            assert_eq!(*lock_type, LockType::ReadChildWrite);
+            assert_eq!(*lock_type.value(), LockType::ReadChildWrite);
             let lock_type = trie.get(key_path![b"read", b"read_recur"]).unwrap();
-            assert_eq!(*lock_type, LockType::ReadRecursive)
+            assert_eq!(*lock_type.value(), LockType::ReadRecursive)
         }
 
         {
             let lock_type = trie.get_mut(key_path![b"read"]).unwrap();
-            assert_eq!(*lock_type, LockType::ReadChildWrite);
+            assert_eq!(*lock_type.value(), LockType::ReadChildWrite);
             let lock_type = trie.get_mut(key_path![b"read", b"read_recur"]).unwrap();
-            assert_eq!(*lock_type, LockType::ReadRecursive)
+            assert_eq!(*lock_type.value(), LockType::ReadRecursive)
         }
 
         assert!(trie.validate_read(&key_path![b"read"]).is_ok());
@@ -542,27 +552,39 @@ mod tests {
         trie.upsert(key_path![b"1", b"3", b"6"], || false, false)?;
         trie.upsert(key_path![b"1", b"3", b"7"], || false, false)?;
 
-        *trie.get_mut(key_path![b"1", b"2", b"4"]).unwrap() = true;
+        *trie
+            .get_mut(key_path![b"1", b"2", b"4"])
+            .unwrap()
+            .value_mut() = true;
 
         assert_eq!(
             key_path![b"1", b"2", b"4"],
             trie.lca(|v| *v).unwrap().as_path()
         );
 
-        *trie.get_mut(key_path![b"1", b"2", b"5"]).unwrap() = true;
+        *trie
+            .get_mut(key_path![b"1", b"2", b"5"])
+            .unwrap()
+            .value_mut() = true;
 
         assert_eq!(key_path![b"1", b"2"], trie.lca(|v| *v).unwrap().as_path());
 
-        *trie.get_mut(key_path![b"1", b"3", b"7"]).unwrap() = true;
+        *trie
+            .get_mut(key_path![b"1", b"3", b"7"])
+            .unwrap()
+            .value_mut() = true;
 
         assert_eq!(key_path![b"1"], trie.lca(|v| *v).unwrap().as_path());
 
-        *trie.get_mut(key_path![b"1", b"3", b"6"]).unwrap() = true;
+        *trie
+            .get_mut(key_path![b"1", b"3", b"6"])
+            .unwrap()
+            .value_mut() = true;
 
         assert_eq!(key_path![b"1"], trie.lca(|v| *v).unwrap().as_path());
 
         trie.upsert(key_path![b"8"], || false, false)?;
-        *trie.get_mut(key_path![b"8"]).unwrap() = true;
+        *trie.get_mut(key_path![b"8"]).unwrap().value_mut() = true;
 
         assert_eq!(key_path![], trie.lca(|v| *v).unwrap().as_path());
 

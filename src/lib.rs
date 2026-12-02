@@ -1,5 +1,6 @@
 #![feature(coverage_attribute)]
 #![allow(dead_code)]
+#![feature(rustc_private)]
 
 pub mod bio;
 pub mod bll;
