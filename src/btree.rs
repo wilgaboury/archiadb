@@ -451,11 +451,11 @@ async fn upsert<'a, 'b, B: BlockIo>(
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
 ) -> Result<()> {
-    assert!(ctx.root.buf_next.as_ref().header().kind == BNodeKind::Root);
+    assert!(ctx.roots.value.buf_next.as_ref().header().kind == BNodeKind::Root);
 
     // new btree, empty root node
     {
-        let header = from_bytes_mut::<BNodeRootHeader>(ctx.root.buf_next.as_mut());
+        let header = from_bytes_mut::<BNodeRootHeader>(ctx.roots.value.buf_next.as_mut());
         if header.node.len() == 0 {
             let mut buf = flux.buf();
             let header = from_bytes_mut::<BNodeHeader>(buf.as_mut());
@@ -464,7 +464,7 @@ async fn upsert<'a, 'b, B: BlockIo>(
             let ret = upsert_leaf(SearchResult::Insert(0), buf, key, value, ctx, flux).await?;
             match ret {
                 PrevUpsertSplitResult::Single(child) => {
-                    insert_init_at_inner(ctx.root.buf_next.as_mut(), child);
+                    insert_init_at_inner(ctx.roots.value.buf_next.as_mut(), child);
                 }
                 _ => {
                     // no-op - new empty node, should never split
@@ -475,7 +475,7 @@ async fn upsert<'a, 'b, B: BlockIo>(
         }
     }
 
-    let (root_search, mut path) = get_path(key, ctx.root.buf_next.as_ref(), flux).await?;
+    let (root_search, mut path) = get_path(key, ctx.roots.value.buf_next.as_ref(), flux).await?;
 
     let (leaf_search, leaf_buf) = path.pop().unwrap();
 
@@ -591,16 +591,24 @@ async fn upsert_root<'a, 'b, B: BlockIo>(
 
     match split {
         PrevUpsertSplitResult::Single(pg_idx) => {
-            write_page_ptr(ctx.root.buf_next.as_mut(), search_idx, pg_idx);
+            write_page_ptr(ctx.roots.value.buf_next.as_mut(), search_idx, pg_idx);
         }
         PrevUpsertSplitResult::Split(left, split, right) => {
-            let can_insert = remaining_bytes(ctx.root.buf_next.as_ref())
+            let can_insert = remaining_bytes(ctx.roots.value.buf_next.as_ref())
                 > in_pg_size_of::<PgIdxDisk>() + in_pg_len(&split) + in_pg_size_of::<SlotDisk>();
             if can_insert {
-                insert_at_inner(ctx.root.buf_next.as_mut(), search_idx, left, &split, right);
+                insert_at_inner(
+                    ctx.roots.value.buf_next.as_mut(),
+                    search_idx,
+                    left,
+                    &split,
+                    right,
+                );
             } else {
                 let mut target = flux.buf();
-                target.as_mut().copy_from_slice(ctx.root.buf_next.as_ref());
+                target
+                    .as_mut()
+                    .copy_from_slice(ctx.roots.value.buf_next.as_ref());
                 root_to_inner(target.as_mut());
 
                 let ret =
@@ -611,9 +619,10 @@ async fn upsert_root<'a, 'b, B: BlockIo>(
 
                 match ret {
                     PrevUpsertSplitResult::Split(left, split, right) => {
-                        let header = from_bytes_mut::<BNodeRootHeader>(ctx.root.buf_next.as_mut());
+                        let header =
+                            from_bytes_mut::<BNodeRootHeader>(ctx.roots.value.buf_next.as_mut());
                         header.node.len.set(0);
-                        insert_at_inner(ctx.root.buf_next.as_mut(), 0, left, &split, right);
+                        insert_at_inner(ctx.roots.value.buf_next.as_mut(), 0, left, &split, right);
                     }
                     _ => {
                         // no-op, should never get here
@@ -695,7 +704,7 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
             let mut path = KeyPathBuf::new();
             path.push(key);
 
-            let root = ctx.root.buf_next.as_ref().to_owned();
+            let root = ctx.roots.value.buf_next.as_ref().to_owned();
             let mut scan = Scan::new(&root, ScanRange::ALL, ScanDirection::Ascending, flux);
 
             while let Some((key, value)) = scan.next().await? {
@@ -743,7 +752,7 @@ async fn delete<'a, 'b, B: BlockIo>(
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
 ) -> Result<()> {
-    let (root_search, mut path) = get_path(key, ctx.root.buf_next.as_ref(), flux).await?;
+    let (root_search, mut path) = get_path(key, ctx.roots.value.buf_next.as_ref(), flux).await?;
 
     let (leaf_search, mut leaf_buf) = path.pop().unwrap();
 
@@ -778,12 +787,12 @@ async fn delete<'a, 'b, B: BlockIo>(
     }
 
     if let Some(pg) = maybe_pg {
-        let cur_pg = get_page_ptr(ctx.root.buf_next.as_ref(), root_search.pg_idx());
+        let cur_pg = get_page_ptr(ctx.roots.value.buf_next.as_ref(), root_search.pg_idx());
         if pg != cur_pg {
-            write_page_ptr(ctx.root.buf_next.as_mut(), root_search.pg_idx(), pg);
+            write_page_ptr(ctx.roots.value.buf_next.as_mut(), root_search.pg_idx(), pg);
         }
     } else {
-        remove_at_inner(ctx.root.buf_next.as_mut(), root_search.pg_idx());
+        remove_at_inner(ctx.roots.value.buf_next.as_mut(), root_search.pg_idx());
     }
 
     Ok(())
@@ -1036,7 +1045,7 @@ mod tests {
                 map.insert(key, value);
 
                 // for (_i, (key, value)) in map.iter().enumerate() {
-                //     if let Some(found) = get(&key, ctx.root.buf.as_ref(), &mut flux).await? {
+                //     if let Some(found) = get(&key, ctx.roots.value.buf.as_ref(), &mut flux).await? {
                 //         if let BtreeGetResult::ValueEmbedded { buf, loc, len } = found {
                 //             assert_eq!(value, &buf.as_ref()[loc..loc + len])
                 //         } else {
@@ -1052,7 +1061,13 @@ mod tests {
             let mut get_result = None;
 
             for (_i, (key, value)) in map.iter().enumerate() {
-                get(&key, ctx.root.buf_next.as_ref(), &mut flux, &mut get_result).await?;
+                get(
+                    &key,
+                    ctx.roots.value.buf_next.as_ref(),
+                    &mut flux,
+                    &mut get_result,
+                )
+                .await?;
 
                 if let Some(found) = &get_result {
                     if let BTreeGetResult::ValueEmbedded { value_buf, len } = found {
@@ -1113,7 +1128,13 @@ mod tests {
 
                 map.remove(key);
                 delete(key, &mut flux, &mut ctx).await?;
-                get(key, ctx.root.buf_next.as_ref(), &mut flux, &mut get_result).await?;
+                get(
+                    key,
+                    ctx.roots.value.buf_next.as_ref(),
+                    &mut flux,
+                    &mut get_result,
+                )
+                .await?;
 
                 if let Some(_) = &get_result {
                     panic!("expected key to be gone: {}", str::from_utf8(key)?);
@@ -1121,7 +1142,13 @@ mod tests {
             }
 
             for (_i, (key, value)) in map.iter().enumerate() {
-                get(key, ctx.root.buf_next.as_ref(), &mut flux, &mut get_result).await?;
+                get(
+                    key,
+                    ctx.roots.value.buf_next.as_ref(),
+                    &mut flux,
+                    &mut get_result,
+                )
+                .await?;
 
                 if let Some(found) = &get_result {
                     if let BTreeGetResult::ValueEmbedded { value_buf, len } = found {
@@ -1206,7 +1233,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1216,7 +1243,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Inclusive(int_to_key(3)), ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1226,7 +1253,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Inclusive(int_to_key(4)), ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1236,7 +1263,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Exclusive(int_to_key(4)), ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1246,7 +1273,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Inclusive(int_to_key(5)), ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1256,7 +1283,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Exclusive(int_to_key(5)), ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1266,7 +1293,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(
                     ScanBoundry::Open,
                     ScanBoundry::Inclusive(int_to_key(20_000)),
@@ -1279,7 +1306,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(
                     ScanBoundry::Open,
                     ScanBoundry::Exclusive(int_to_key(20_000)),
@@ -1292,7 +1319,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(19999))),
                 ScanDirection::Ascending,
                 &flux,
@@ -1302,7 +1329,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Exclusive(int_to_key(19999))),
                 ScanDirection::Ascending,
                 &flux,
@@ -1314,7 +1341,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Open),
                 ScanDirection::Descending,
                 &flux,
@@ -1324,7 +1351,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(20001))),
                 ScanDirection::Descending,
                 &flux,
@@ -1334,7 +1361,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(20000))),
                 ScanDirection::Descending,
                 &flux,
@@ -1344,7 +1371,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Exclusive(int_to_key(20000))),
                 ScanDirection::Descending,
                 &flux,
@@ -1354,7 +1381,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(19999))),
                 ScanDirection::Descending,
                 &flux,
@@ -1364,7 +1391,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Exclusive(int_to_key(19999))),
                 ScanDirection::Descending,
                 &flux,
@@ -1374,7 +1401,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Inclusive(int_to_key(4)), ScanBoundry::Open),
                 ScanDirection::Descending,
                 &flux,
@@ -1384,7 +1411,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Exclusive(int_to_key(4)), ScanBoundry::Open),
                 ScanDirection::Descending,
                 &flux,
@@ -1394,7 +1421,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Inclusive(int_to_key(5)), ScanBoundry::Open),
                 ScanDirection::Descending,
                 &flux,
@@ -1404,7 +1431,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.root.buf_next.as_ref(),
+                test_ctx.roots.value.buf_next.as_ref(),
                 ScanRange::range(ScanBoundry::Exclusive(int_to_key(5)), ScanBoundry::Open),
                 ScanDirection::Descending,
                 &flux,

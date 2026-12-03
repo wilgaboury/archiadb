@@ -20,6 +20,7 @@ use crate::{
     galloc::Galloc,
     lalloc::{Arena, FreeListHeader, LallocCtx, idxs_per_fl_page, read_fl_idx, write_fl_and_reset},
     meta::{Meta, MetaHandler},
+    trie::KeyTrieNode,
     uint::{PgIdx, PgIdxDisk},
     uring::BlockIoUring,
     util::{
@@ -184,7 +185,7 @@ pub(crate) struct TestLallocCtx<'d, B: BlockIo> {
     pub(crate) meta: MetaHandler,
     pub(crate) bio: B,
     pub(crate) defer_guard: DeferGuard<'d>,
-    pub(crate) root: BRootInfo,
+    pub(crate) roots: KeyTrieNode<BRootInfo>,
 }
 
 impl<'d, B: BlockIo> TestLallocCtx<'d, B> {
@@ -194,7 +195,7 @@ impl<'d, B: BlockIo> TestLallocCtx<'d, B> {
             meta: &self.meta,
             bio: &self.bio,
             defer_guard: &mut self.defer_guard,
-            root: &mut self.root,
+            roots: &mut self.roots,
         }
     }
 }
@@ -246,7 +247,7 @@ pub(crate) async fn init_basic_mem_db<'a, B: BlockIo>(
         meta: MetaHandler::from_bio(bio).await?,
         bio: bio.clone(),
         defer_guard: defer.begin(),
-        root: BRootInfo::new(FrontBack::new(2, 3), root_buf.as_ref()),
+        roots: KeyTrieNode::new(BRootInfo::new(FrontBack::new(2, 3), root_buf.as_ref())),
     })
 }
 
@@ -433,22 +434,26 @@ pub(crate) async fn commit_btree_root<'a, 'd, B: BlockIo>(
 ) -> Result<()> {
     write_fl_and_reset(ctx, flux).await?;
 
-    let version = from_bytes::<BNodeRootHeader>(ctx.root.buf_cur.as_ref())
+    let version = from_bytes::<BNodeRootHeader>(ctx.roots.value.buf_cur.as_ref())
         .version
         .get()
         + 1;
-    from_bytes_mut::<BNodeRootHeader>(ctx.root.buf_next.as_mut())
+    from_bytes_mut::<BNodeRootHeader>(ctx.roots.value.buf_next.as_mut())
         .version
         .set(version);
 
     let mut buf = flux.bio.buf();
-    buf.as_mut().copy_from_slice(ctx.root.buf_next.as_ref());
-    flux.write_at(ctx.root.fb.back(), buf);
+    buf.as_mut()
+        .copy_from_slice(ctx.roots.value.buf_next.as_ref());
+    flux.write_at(ctx.roots.value.fb.back(), buf);
     flux.flush().await?;
     flux.bio.sync().await?;
-    ctx.root.fb.flip();
+    ctx.roots.value.fb.flip();
     flux.clear();
-    ctx.root.buf_cur.copy_from_slice(ctx.root.buf_next.as_ref());
+    ctx.roots
+        .value
+        .buf_cur
+        .copy_from_slice(ctx.roots.value.buf_next.as_ref());
 
     Ok(())
 }

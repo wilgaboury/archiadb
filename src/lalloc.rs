@@ -12,6 +12,7 @@ use crate::{
     galloc::{Galloc, GallocCtx, galloc},
     key::KeyPathBuf,
     meta::MetaHandler,
+    trie::KeyTrieNode,
     uint::{InPgIdx, PgIdx, PgIdxDisk},
     util::{ChecksumDisk, from_bytes, from_bytes_mut},
 };
@@ -169,8 +170,9 @@ pub(crate) async fn write_fl<'a, 'd, B: BlockIo>(
 ) -> Result<Option<PgIdx>> {
     // NOTE: this function could be more complicated and do proper ordering of deferred/free pg idxs for better effiecency
 
-    let mut next = ctx.root.lalloc.clean.unwrap_or(0);
-    while !ctx.root.lalloc.deferred.is_empty() || !ctx.root.lalloc.free.is_empty() {
+    let mut next = ctx.roots.value().lalloc.clean.unwrap_or(0);
+    while !ctx.roots.value().lalloc.deferred.is_empty() || !ctx.roots.value().lalloc.free.is_empty()
+    {
         let n_pg_idx = lalloc_from_dirty_or_arena(ctx).await?;
         let mut buf = ctx.bio.buf();
         from_bytes_mut::<FreeListHeader>(buf.as_mut())
@@ -180,9 +182,15 @@ pub(crate) async fn write_fl<'a, 'd, B: BlockIo>(
         let mut i = 0;
         let idxs_per = idxs_per_fl_page(ctx.bio.page_size());
         while i < idxs_per
-            && (!ctx.root.lalloc.deferred.is_empty() || !ctx.root.lalloc.free.is_empty())
+            && (!ctx.roots.value().lalloc.deferred.is_empty()
+                || !ctx.roots.value().lalloc.free.is_empty())
         {
-            let free_idx = ctx.root.lalloc.pop_deferred_then_free().unwrap();
+            let free_idx = ctx
+                .roots
+                .value_mut()
+                .lalloc
+                .pop_deferred_then_free()
+                .unwrap();
             write_fl_idx(buf.as_mut(), i, free_idx);
             i += 1;
         }
@@ -202,12 +210,14 @@ pub(crate) async fn write_fl_and_reset<'a, 'd, B: BlockIo>(
     flux: &mut Flux<B>,
 ) -> Result<()> {
     let free = write_fl(ctx, flux).await?;
-    let header = from_bytes_mut::<BNodeRootHeader>(ctx.root.buf_next.as_mut());
-    header.arena.from(&ctx.root.lalloc.arena);
+    let root = ctx.roots.value_mut();
+    let header = from_bytes_mut::<BNodeRootHeader>(root.buf_next.as_mut());
+    let lalloc = &mut root.lalloc;
+    header.arena.from(&lalloc.arena);
     header.free.set(free.unwrap_or(0));
 
-    ctx.root.lalloc.clean = free;
-    ctx.root.lalloc.orig_next = ctx.root.lalloc.arena.next;
+    lalloc.clean = free;
+    lalloc.orig_next = lalloc.arena.next;
 
     Ok(())
 }
@@ -222,34 +232,39 @@ pub(crate) struct LallocCtx<'a, 'd, B: BlockIo> {
     pub(crate) meta: &'a MetaHandler,
     pub(crate) bio: &'a B,
     pub(crate) defer_guard: &'a mut DeferGuard<'d>,
-    pub(crate) root: &'a mut BRootInfo,
+    pub(crate) roots: &'a mut KeyTrieNode<BRootInfo>,
 }
 
 impl<'a, 'd, B: BlockIo> LallocCtx<'a, 'd, B> {
     pub(crate) fn to_galloc_ctx(&mut self) -> GallocCtx<'_, B> {
+        let root = self.roots.value_mut();
         GallocCtx {
             galloc: self.galloc,
             meta: self.meta,
             bio: self.bio,
-            fb: &mut self.root.fb,
-            root_buf: &mut self.root.buf_cur,
+            fb: &mut root.fb,
+            root_buf: &mut root.buf_cur,
         }
     }
 }
 
 pub(crate) async fn lalloc<'a, 'd, B: BlockIo>(ctx: &mut LallocCtx<'a, 'd, B>) -> Result<PgIdx> {
-    let header: &mut BNodeRootHeader = from_bytes_mut::<BNodeRootHeader>(ctx.root.buf_cur.as_mut());
+    let header: &mut BNodeRootHeader =
+        from_bytes_mut::<BNodeRootHeader>(ctx.roots.value_mut().buf_cur.as_mut());
     if !header.arena.is_valid() && header.free.get() == 0 {
         // post arena encode crash + fl depletion could leave inlavid arena with large len. this code makes sure to use that len for galloc not init.
         let len = next_arena_len(header.arena.len.get());
-        ctx.root.lalloc.arena = galloc(ctx.to_galloc_ctx(), len).await?;
-        ctx.root.lalloc.orig_next = ctx.root.lalloc.arena.next;
-        let free = ctx.root.lalloc.arena.pop().unwrap();
+        let arena = galloc(ctx.to_galloc_ctx(), len).await?;
+        let lalloc = &mut ctx.roots.value_mut().lalloc;
+        lalloc.arena = arena;
+        lalloc.orig_next = lalloc.arena.next;
+        let free = lalloc.arena.pop().unwrap();
         return Ok(free);
     }
 
     if let Some(free) =
-        find_free_idx_and_consume_fl(ctx.defer_guard, ctx.bio, &mut ctx.root.lalloc).await?
+        find_free_idx_and_consume_fl(ctx.defer_guard, ctx.bio, &mut ctx.roots.value_mut().lalloc)
+            .await?
     {
         return Ok(free);
     }
@@ -312,7 +327,7 @@ pub(crate) async fn load_fl_node<B: BlockIo>(
 pub(crate) async fn lalloc_from_dirty_or_arena<'a, 'd, B: BlockIo>(
     ctx: &mut LallocCtx<'a, 'd, B>,
 ) -> Result<PgIdx> {
-    if let Some(free) = ctx.root.lalloc.free.pop() {
+    if let Some(free) = ctx.roots.value_mut().lalloc.free.pop() {
         Ok(free)
     } else {
         lalloc_from_arena_or_galloc(ctx).await
@@ -323,21 +338,24 @@ pub(crate) async fn lalloc_from_arena_or_galloc<'a, 'd, B: BlockIo>(
     ctx: &mut LallocCtx<'a, 'd, B>,
 ) -> Result<PgIdx> {
     if let Some(free) = ctx
-        .root
+        .roots
+        .value_mut()
         .lalloc
         .pop_arena_with_encode_reserve(ctx.bio.page_size())
     {
         Ok(free)
     } else {
-        encode_arena_and_sync(ctx.bio, ctx.root).await?;
+        encode_arena_and_sync(ctx.bio, ctx.roots.value_mut()).await?;
 
         let next_len = {
-            let header = from_bytes_mut::<BNodeRootHeader>(ctx.root.buf_cur.as_mut());
+            let header = from_bytes_mut::<BNodeRootHeader>(ctx.roots.value_mut().buf_cur.as_mut());
             next_arena_len(header.arena.len.get())
         };
-        ctx.root.lalloc.arena = galloc(ctx.to_galloc_ctx(), next_len).await?;
-        ctx.root.lalloc.orig_next = ctx.root.lalloc.arena.next;
-        Ok(ctx.root.lalloc.arena.pop().unwrap())
+        let arena = galloc(ctx.to_galloc_ctx(), next_len).await?;
+        let lalloc = &mut ctx.roots.value_mut().lalloc;
+        lalloc.arena = arena;
+        lalloc.orig_next = lalloc.arena.next;
+        Ok(lalloc.arena.pop().unwrap())
     }
 }
 
@@ -424,6 +442,7 @@ mod tests {
             read_fl_idx, write_fl,
         },
         test::{TmpDir, commit_btree_root, init_basic_mem_db, shuffle},
+        trie::KeyTrieNode,
         uint::PgIdx,
         uring::MIN_PAGE_SIZE,
         util::from_bytes,
@@ -436,14 +455,14 @@ mod tests {
         let db = tmp.db().await?;
         let bio = &db.inner.bio;
         let mut txn = db.txn().write(key_path![])?.begin().await;
-        let mut root = txn.create_root_root_info().await?;
-        let mut ctx = txn.to_lalloc_ctx(&mut root);
+        let mut trie = KeyTrieNode::new(txn.create_root_root_info().await?);
+        let mut ctx = txn.to_lalloc_ctx(&mut trie);
 
         assert_eq!(4, lalloc(&mut ctx).await?);
 
         {
-            assert_eq!(3, ctx.root.fb.front());
-            assert_eq!(2, ctx.root.fb.back());
+            assert_eq!(3, ctx.roots.value().fb.front());
+            assert_eq!(2, ctx.roots.value().fb.back());
         }
 
         assert_eq!(5, lalloc(&mut ctx).await?);
@@ -453,14 +472,14 @@ mod tests {
         assert_eq!(9, lalloc(&mut ctx).await?);
         assert_eq!(10, lalloc(&mut ctx).await?);
 
-        let root_buf = bio.read(ctx.root.fb.front()).await?;
+        let root_buf = bio.read(ctx.roots.value().fb.front()).await?;
         let header = from_bytes::<BNodeRootHeader>(root_buf.as_ref());
         let start_version = header.version.get();
         assert_eq!(12, lalloc(&mut ctx).await?);
 
-        assert_eq!(3, root.fb.front());
-        assert_eq!(2, root.fb.back());
-        let root_buf = bio.read(root.fb.front()).await?;
+        assert_eq!(3, ctx.roots.value.fb.front());
+        assert_eq!(2, ctx.roots.value.fb.back());
+        let root_buf = bio.read(ctx.roots.value.fb.front()).await?;
         let root = from_bytes::<BNodeRootHeader>(root_buf.as_ref());
         assert_eq!(11, root.free.get());
         assert_eq!(start_version + 2, root.version.get());
@@ -490,8 +509,8 @@ mod tests {
         let db = tmp.db().await?;
         let bio = &db.inner.bio;
         let mut txn = db.txn().write(key_path![])?.begin().await;
-        let mut root = txn.create_root_root_info().await?;
-        let (mut ctx, flux) = txn.to_lalloc_ctx_and_flux(&mut root);
+        let mut trie = KeyTrieNode::new(txn.create_root_root_info().await?);
+        let (mut ctx, flux) = txn.to_lalloc_ctx_and_flux(&mut trie);
 
         let free = write_fl(&mut ctx, flux).await?;
         assert_eq!(None, free);
@@ -499,8 +518,8 @@ mod tests {
         assert_eq!(4, lalloc(&mut ctx).await?);
         assert_eq!(5, lalloc(&mut ctx).await?);
 
-        free_on_disk_pg(&mut ctx.root.lalloc, &mut ctx.defer_guard, 4);
-        free_on_disk_pg(&mut ctx.root.lalloc, &mut ctx.defer_guard, 5);
+        free_on_disk_pg(&mut ctx.roots.value.lalloc, &mut ctx.defer_guard, 4);
+        free_on_disk_pg(&mut ctx.roots.value.lalloc, &mut ctx.defer_guard, 5);
 
         let free = write_fl(&mut ctx, flux).await?;
         assert_eq!(Some(6), free);
@@ -572,7 +591,10 @@ mod tests {
                             for v in alloc_before_sync_rand[0..end].iter() {
                                 alloc_before_sync.remove(v);
                                 free_after_sync.insert(*v);
-                                ctx.root.lalloc.free_on_disk_pg(&mut ctx.defer_guard, *v);
+                                ctx.roots
+                                    .value
+                                    .lalloc
+                                    .free_on_disk_pg(&mut ctx.defer_guard, *v);
                             }
                         }
 
@@ -586,7 +608,7 @@ mod tests {
                             for v in alloc_after_sync_rand[0..end].iter() {
                                 alloc_after_sync.remove(v);
                                 free_after_sync.insert(*v);
-                                ctx.root.lalloc.free_in_mem_page(*v);
+                                ctx.roots.value.lalloc.free_in_mem_page(*v);
                             }
                         }
                     }
@@ -598,8 +620,8 @@ mod tests {
                             let mut ctx = test_ctx.ctx();
                             commit_btree_root(&mut ctx, &mut flux).await?;
 
-                            assert!(ctx.root.lalloc.deferred.is_empty());
-                            assert!(ctx.root.lalloc.free.is_empty());
+                            assert!(ctx.roots.value.lalloc.deferred.is_empty());
+                            assert!(ctx.roots.value.lalloc.free.is_empty());
                         }
 
                         alloc_after_sync.drain().for_each(|idx| {
@@ -630,7 +652,7 @@ mod tests {
                 {
                     let ctx = test_ctx.ctx();
                     let idxs_per = idxs_per_fl_page(MIN_PAGE_SIZE);
-                    let buf = bio.read(ctx.root.fb.front()).await?;
+                    let buf = bio.read(ctx.roots.value.fb.front()).await?;
                     let header = from_bytes::<BNodeRootHeader>(&buf);
                     let mut cur = header.free.get();
 

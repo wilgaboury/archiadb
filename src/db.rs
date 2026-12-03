@@ -17,7 +17,7 @@ use crate::{
     lalloc::{Lalloc, LallocCtx},
     lock::{Lock, LockGuard, LockType},
     meta::MetaHandler,
-    trie::KeyTrie,
+    trie::{KeyTrie, KeyTrieNode},
     uint::PgIdx,
     uring::{BlockIoUring, DEFAULT_CQ_SIZE, DEFAULT_SQ_SIZE},
     util::{
@@ -195,23 +195,26 @@ pub struct Txn<'a, B: BlockIo> {
     pub(crate) free: Vec<u64>,
     pub(crate) ops: KeyTrie<LockType>,
     pub(crate) flux: Flux<B>,
-    pub(crate) roots: KeyTrie<Option<BRootInfo>>,
+    pub(crate) roots: KeyTrie<BRootInfo>,
 }
 
 impl<'a, B: BlockIo> Txn<'a, B> {
-    pub(crate) fn to_lalloc_ctx<'b>(&'b mut self, root: &'b mut BRootInfo) -> LallocCtx<'b, 'a, B> {
+    pub(crate) fn to_lalloc_ctx<'b>(
+        &'b mut self,
+        roots: &'b mut KeyTrieNode<BRootInfo>,
+    ) -> LallocCtx<'b, 'a, B> {
         LallocCtx {
             galloc: &self.db.galloc,
             meta: &self.db.meta,
             bio: &self.db.bio,
             defer_guard: &mut self.defer_guard,
-            root,
+            roots,
         }
     }
 
     pub(crate) fn to_lalloc_ctx_and_flux<'b>(
         &'b mut self,
-        root: &'b mut BRootInfo,
+        roots: &'b mut KeyTrieNode<BRootInfo>,
     ) -> (LallocCtx<'b, 'a, B>, &'b mut Flux<B>) {
         (
             LallocCtx {
@@ -219,7 +222,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
                 meta: &self.db.meta,
                 bio: &self.db.bio,
                 defer_guard: &mut self.defer_guard,
-                root,
+                roots,
             },
             &mut self.flux,
         )
@@ -296,12 +299,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
     // 3. swap buf root
     // 4. fysnc
     pub async fn commit(&mut self) -> Result<()> {
-        let keys = self
-            .roots
-            .dfs_iter()
-            .filter(|(_k, v)| v.is_some())
-            .map(|(k, _v)| k)
-            .collect::<Vec<_>>();
+        let keys = self.roots.dfs_iter().map(|(k, _v)| k).collect::<Vec<_>>();
 
         let lca = lca(keys.iter().map(|k| k.as_ref()));
 

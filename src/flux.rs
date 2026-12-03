@@ -146,12 +146,12 @@ impl<B: BlockIo> FluxBuf<B> {
                 // no-op
             }
             FluxBuf::Disk(pg_idx, _buf) => {
-                free_on_disk_pg(&mut ctx.root.lalloc, ctx.defer_guard, pg_idx);
+                free_on_disk_pg(&mut ctx.roots.value.lalloc, ctx.defer_guard, pg_idx);
             }
             FluxBuf::Alloc(alloc) => {
                 let idx = alloc.idx;
                 flux.inner.borrow_mut().map.remove(&idx);
-                ctx.root.lalloc.free_in_mem_page(idx);
+                ctx.roots.value.lalloc.free_in_mem_page(idx);
             }
         }
     }
@@ -161,7 +161,7 @@ impl<B: BlockIo> FluxBuf<B> {
                 // no-op
             }
             FluxBuf::Disk(pg_idx, _buf) => {
-                free_on_disk_pg(&mut ctx.root.lalloc, ctx.defer_guard, pg_idx);
+                free_on_disk_pg(&mut ctx.roots.value.lalloc, ctx.defer_guard, pg_idx);
             }
             FluxBuf::Alloc(_data) => {
                 // no-op
