@@ -12,21 +12,21 @@ use rand::{Rng, RngCore};
 
 use crate::{
     bio::{BlockIo, BlockIoDefault, BlockIoRapidHash},
-    bnode::{BNodeHeader, BNodeRootHeader, get_page_ptr, get_value_leaf, in_pg_size_of},
+    bnode::BNodeRootHeader,
     db::{BRootInfo, Db},
     defer::{Defer, DeferGuard},
     file::DbFile,
     flux::Flux,
     galloc::Galloc,
-    lalloc::{Arena, FreeListHeader, LallocCtx, idxs_per_fl_page, read_fl_idx, write_fl_and_reset},
+    lalloc::{Arena, LallocCtx, write_fl_and_reset},
     meta::{Meta, MetaHandler},
     trie::KeyTrieNode,
-    uint::{PgIdx, PgIdxDisk},
+    uint::PgIdx,
     uring::BlockIoUring,
     util::{
-        ChecksumDisk, FrontBack, btree_header_version, from_bytes, from_bytes_mut,
-        meta_header_version, order_front_back,
+        ChecksumDisk, FrontBack, from_bytes, from_bytes_mut, meta_header_version, order_front_back,
     },
+    visit::{PageVisitData, visit_pages_btree_root},
 };
 
 pub(crate) const DEFAULT_FILE_PATH: &str = "test.db";
@@ -323,97 +323,20 @@ pub(crate) async fn analyze_reachability_btree_root<B: BlockIo>(
     root_idx_2: PgIdx,
     reach: &mut PageReachability,
 ) -> Result<()> {
-    reach.used.insert(root_idx_1);
-    reach.used.insert(root_idx_2);
-
-    let r1 = bio.read(root_idx_1).await?;
-    let r2 = bio.read(root_idx_2).await?;
-    let (_, root_buf, _, _) = order_front_back((), r1, (), r2, btree_header_version)?;
-
-    let root = from_bytes::<BNodeRootHeader>(root_buf.as_ref());
-
-    if root.arena.is_valid() {
-        let start = root.arena.start.get() + root.arena.next.get();
-        let end = root.arena.start.get() + root.arena.len.get();
-        for i in start..end {
-            reach.free.insert(i);
-        }
-    }
-
-    let mut next = root.free.get();
-    let idxs_per = idxs_per_fl_page(bio.page_size());
-    while next != 0 {
-        reach.used.insert(next);
-        let fl_buf = bio.read(next).await?;
-
-        for i in 0..idxs_per {
-            let fl_idx = read_fl_idx(fl_buf.as_ref(), i);
-            if fl_idx != 0 {
-                reach.free.insert(fl_idx);
-            } else {
-                break;
+    visit_pages_btree_root(
+        root_idx_1,
+        root_idx_2,
+        &mut |idx| bio.read(idx),
+        &mut |data| match data {
+            PageVisitData::Full { idx, .. } => {
+                reach.used.insert(idx);
             }
-        }
-
-        next = from_bytes::<FreeListHeader>(fl_buf.as_ref()).next.get();
-    }
-
-    for i in 0..root.node.len.get() {
-        let pg_idx = get_page_ptr(root_buf.as_ref(), i);
-        analyze_reachability_btree_node(bio, pg_idx, reach).await?;
-    }
-
-    Ok(())
-}
-
-pub(crate) async fn analyze_reachability_btree_node<B: BlockIo>(
-    bio: &B,
-    pg_idx: PgIdx,
-    reach: &mut PageReachability,
-) -> Result<()> {
-    reach.used.insert(pg_idx);
-
-    let buf = bio.read(pg_idx).await?;
-    let header = from_bytes::<BNodeHeader>(buf.as_ref());
-
-    match header.kind {
-        crate::bnode::BNodeKind::Root => panic!("method should not be called on root"),
-        crate::bnode::BNodeKind::Inner => {
-            for i in 0..header.len.get() {
-                let pg_idx = get_page_ptr(buf.as_ref(), i);
-                Box::pin(analyze_reachability_btree_node(bio, pg_idx, reach)).await?;
+            PageVisitData::Free(idx) => {
+                reach.free.insert(idx);
             }
-        }
-        crate::bnode::BNodeKind::Leaf => {
-            for i in 0..header.len.get() {
-                let value = get_value_leaf(buf.as_ref(), i);
-                match value {
-                    crate::bnode::LeafValueGetResult::Btree { pg_idx_1, pg_idx_2 } => {
-                        Box::pin(analyze_reachability_btree_root(
-                            bio, pg_idx_1, pg_idx_2, reach,
-                        ))
-                        .await?;
-                    }
-                    crate::bnode::LeafValueGetResult::ValueEmbedded { .. } => {
-                        // no-op
-                    }
-                    crate::bnode::LeafValueGetResult::ValueLinkedList { mut pg_idx, .. } => {
-                        let chunk_size = (bio.page_size()
-                            - in_pg_size_of::<PgIdxDisk>()
-                            - in_pg_size_of::<ChecksumDisk>())
-                            as usize;
-                        while pg_idx != 0 {
-                            reach.used.insert(pg_idx);
-                            let buf = bio.read(pg_idx).await?;
-                            pg_idx = from_bytes::<PgIdxDisk>(&buf.as_ref()[chunk_size..]).get();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
+        },
+    )
+    .await
 }
 
 pub(crate) fn shuffle<T, R: RngCore>(vec: &mut [T], rng: &mut R) {

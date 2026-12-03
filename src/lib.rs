@@ -21,6 +21,7 @@ pub mod trie;
 pub mod uint;
 pub mod uring;
 pub mod util;
+pub mod visit;
 
 #[coverage(off)]
 #[cfg(test)]

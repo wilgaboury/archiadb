@@ -2,6 +2,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use bon::bon;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -25,6 +26,17 @@ use crate::{
         read_root_w_retry,
     },
 };
+
+#[repr(u8)]
+#[derive(PartialEq, Eq, Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum PageKind {
+    BTreeRoot = 0,
+    BTreeInner,
+    BTreeLeaf,
+    FreeList,
+    ValueList,
+    Meta = 255, // reserved, not actually used on-disk
+}
 
 #[derive(Debug, Clone)]
 pub struct Db<B: BlockIo> {
