@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
-    key::{self, KeyPath, KeyPathBuf},
+    key::{KeyPath, KeyPathBuf},
     lock::LockType,
 };
 
@@ -25,15 +25,15 @@ impl<T> KeyTrie<T> {
         Self { root: None }
     }
 
-    fn get(&self, key_path: &KeyPath) -> Option<&KeyTrieNode<T>> {
+    pub(crate) fn get(&self, key_path: impl AsRef<KeyPath>) -> Option<&KeyTrieNode<T>> {
         self.root.as_ref()?.get(key_path)
     }
 
-    fn get_mut(&mut self, key_path: &KeyPath) -> Option<&mut KeyTrieNode<T>> {
+    pub(crate) fn get_mut(&mut self, key_path: impl AsRef<KeyPath>) -> Option<&mut KeyTrieNode<T>> {
         self.root.as_mut()?.get_mut(key_path)
     }
 
-    pub fn insert<F: FnMut() -> T>(
+    pub(crate) fn insert<F: FnMut() -> T>(
         &mut self,
         path: &KeyPath,
         mut value_inter: F,
@@ -57,7 +57,7 @@ impl<T> KeyTrie<T> {
         Ok(())
     }
 
-    pub fn remove<F: Fn(&T) -> bool>(
+    pub(crate) fn remove<F: Fn(&T) -> bool>(
         &mut self,
         key_path: &KeyPath,
         should_prune: &F,
@@ -212,29 +212,31 @@ impl KeyTrie<LockType> {
 }
 
 impl<T> KeyTrieNode<T> {
-    pub fn new(value: T) -> Self {
+    pub(crate) fn new(value: T) -> Self {
         Self {
             value,
             children: BTreeMap::new(),
         }
     }
 
-    pub fn value(&self) -> &T {
+    pub(crate) fn value(&self) -> &T {
         &self.value
     }
 
-    pub fn value_mut(&mut self) -> &mut T {
+    pub(crate) fn value_mut(&mut self) -> &mut T {
         &mut self.value
     }
 
-    fn get(&self, key_path: &KeyPath) -> Option<&KeyTrieNode<T>> {
+    pub(crate) fn get(&self, key_path: impl AsRef<KeyPath>) -> Option<&KeyTrieNode<T>> {
         key_path
+            .as_ref()
             .into_iter()
             .try_fold(self, |node, key| node.children.get(key))
     }
 
-    fn get_mut(&mut self, key_path: &KeyPath) -> Option<&mut KeyTrieNode<T>> {
+    pub(crate) fn get_mut(&mut self, key_path: impl AsRef<KeyPath>) -> Option<&mut KeyTrieNode<T>> {
         key_path
+            .as_ref()
             .into_iter()
             .try_fold(self, |node, key| node.children.get_mut(key))
     }
@@ -810,5 +812,115 @@ mod tests {
                 .is_err()
         );
         assert!(trie.insert_lock(key_path![], LockType::Write).is_err());
+    }
+
+    // AI generated test
+    #[test]
+    fn test_remove_comprehensive() -> Result<()> {
+        // Structure built below:
+        //   root  (value: false, non-prunable)
+        //   ├── a (value: true)
+        //   │   ├── x (value: true)
+        //   │   │   ├── 1 (value: true)
+        //   │   │   └── 2 (value: true)
+        //   │   └── y (value: false, non-prunable)
+        //   │       └── 3 (value: true)
+        //   └── b (value: true)
+        //       └── z (value: true)
+        fn build_trie() -> Result<KeyTrie<bool>> {
+            let mut trie = KeyTrie::new();
+            trie.insert(key_path![b"a", b"x", b"1"], || true, true)?;
+            trie.insert(key_path![b"a", b"x", b"2"], || true, true)?;
+            trie.insert(key_path![b"a", b"y", b"3"], || true, true)?;
+            trie.insert(key_path![b"b", b"z"], || true, true)?;
+            // `a/y` is the mid-branch non-prunable node.
+            *trie.get_mut(key_path![b"a", b"y"]).unwrap().value_mut() = false;
+            // Root is also non-prunable so most sub-tests keep it around.
+            *trie.get_mut(key_path![]).unwrap().value_mut() = false;
+            Ok(trie)
+        }
+
+        // ----- Missing path: None, no mutation -----
+        let mut trie = build_trie()?;
+        assert!(trie.remove(&key_path![b"nope"], &|v| *v).is_none());
+        assert!(trie.remove(&key_path![b"a", b"nope"], &|v| *v).is_none());
+        assert!(
+            trie.remove(&key_path![b"a", b"x", b"nope"], &|v| *v)
+                .is_none()
+        );
+        // Trie unchanged after the failed removes.
+        assert!(trie.get(&key_path![b"a", b"x", b"1"]).is_some());
+        assert!(trie.get(&key_path![b"a", b"x", b"2"]).is_some());
+        assert!(trie.get(&key_path![b"a", b"y", b"3"]).is_some());
+
+        // ----- Leaf removal with sibling: no pruning -----
+        assert!(trie.remove(&key_path![b"a", b"x", b"1"], &|v| *v).is_some());
+        assert!(trie.get(&key_path![b"a", b"x", b"1"]).is_none());
+        assert!(trie.get(&key_path![b"a", b"x", b"2"]).is_some()); // sibling kept
+        assert!(trie.get(&key_path![b"a", b"x"]).is_some()); // parent kept
+        assert!(trie.get(&key_path![b"a"]).is_some());
+
+        // ----- Leaf removal empties prunable parent -> prune one level -----
+        // `a/x` becomes empty; its value is `true` so it's pruned. `a` still
+        // has `y`, so pruning stops there.
+        assert!(trie.remove(&key_path![b"a", b"x", b"2"], &|v| *v).is_some());
+        assert!(trie.get(&key_path![b"a", b"x", b"2"]).is_none());
+        assert!(trie.get(&key_path![b"a", b"x"]).is_none()); // pruned
+        assert!(trie.get(&key_path![b"a"]).is_some()); // still has `y`
+
+        // ----- Leaf removal empties non-prunable parent -> stop -----
+        // `a/y` becomes empty, but its value is `false`, so `continue_prune`
+        // is `false` and `a` (and root) are untouched.
+        assert!(trie.remove(&key_path![b"a", b"y", b"3"], &|v| *v).is_some());
+        assert!(trie.get(&key_path![b"a", b"y", b"3"]).is_none());
+        assert!(trie.get(&key_path![b"a", b"y"]).is_some()); // empty, kept
+        assert!(trie.get(&key_path![b"a"]).is_some());
+
+        // ----- Subtree removal: target and all descendants come back -----
+        // `a` currently has only `y` as a child (with no children). Removing
+        // `a` returns the whole subtree.
+        let removed = trie.remove(&key_path![b"a"], &|v| *v).unwrap();
+        assert_eq!(*removed.value(), true);
+        assert!(removed.get(&key_path![b"y"]).is_some()); // subtree travelled with it
+        assert!(trie.get(&key_path![b"a"]).is_none());
+        assert!(trie.get(&key_path![b"a", b"y"]).is_none());
+        // The other branch is untouched.
+        assert!(trie.get(&key_path![b"b"]).is_some());
+        assert!(trie.get(&key_path![b"b", b"z"]).is_some());
+
+        // ----- should_prune = |_| false: only the target is removed -----
+        assert!(trie.remove(&key_path![b"b", b"z"], &|_v| false).is_some());
+        assert!(trie.get(&key_path![b"b", b"z"]).is_none());
+        assert!(trie.get(&key_path![b"b"]).is_some()); // empty, kept on purpose
+
+        // ----- Remove the now-empty `b`; root is empty but non-prunable -----
+        assert!(trie.remove(&key_path![b"b"], &|v| *v).is_some());
+        assert!(trie.get(&key_path![b"b"]).is_none());
+        assert!(trie.root.is_some()); // root survived
+        assert!(trie.root.as_ref().unwrap().children.is_empty());
+        // Root still exists (just empty), so get(&[]) still returns it.
+        assert!(trie.get(&key_path![]).is_some());
+
+        // ----- Remove root via empty path -----
+        trie.insert(key_path![b"x"], || true, true)?;
+        let removed = trie.remove(&key_path![], &|v| *v).unwrap();
+        assert_eq!(*removed.value(), false);
+        assert!(trie.root.is_none());
+        // Root is gone, so get(&[]) returns None.
+        assert!(trie.get(&key_path![]).is_none());
+
+        // ----- Operations on an empty trie -----
+        assert!(trie.remove(&key_path![b"x"], &|_v| true).is_none());
+        assert!(trie.remove(&key_path![], &|_v| true).is_none());
+
+        // ----- Root gets pruned when its value is prunable -----
+        let mut trie = KeyTrie::new();
+        trie.insert(key_path![b"a"], || true, true)?;
+        // Root has value `true` (from `value_inter`) and exactly one child.
+        assert!(trie.remove(&key_path![b"a"], &|v| *v).is_some());
+        assert!(trie.root.is_none()); // root became empty & prunable -> dropped
+        assert!(trie.get(&key_path![]).is_none()); // and so get(&[]) is None
+
+        Ok(())
     }
 }

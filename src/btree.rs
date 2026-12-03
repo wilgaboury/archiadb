@@ -10,7 +10,7 @@ use crate::{
     },
     btree::{ScanBoundry::Open, ScanState::End},
     flux::{Flux, FluxBuf},
-    key::KeyBuf,
+    key::{KeyBuf, KeyPathBuf},
     lalloc::{LallocCtx, lalloc},
     uint::{InPgIdx, PgIdx, PgIdxDisk},
     util::{ChecksumDisk, from_bytes, from_bytes_mut},
@@ -692,7 +692,7 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
         } => {
             let key = get_key_leaf(leaf_buf, idx);
 
-            let mut path = ctx.root.path.clone();
+            let mut path = KeyPathBuf::new();
             path.push(key);
 
             let root = ctx.root.buf_next.as_ref().to_owned();

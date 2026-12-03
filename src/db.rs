@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use bon::bon;
@@ -159,13 +159,12 @@ impl<'a, B: BlockIo> TxnBuilder<'a, B> {
             free: Vec::new(),
             ops: self.ops,
             flux: Flux::new(self.db.bio.clone()),
-            roots: BTreeMap::new(),
+            roots: KeyTrie::new(),
         }
     }
 }
 
 pub(crate) struct BRootInfo {
-    pub(crate) path: KeyPathBuf, // duplicating data, for fun and not for profit :/
     pub(crate) fb: FrontBack,
     pub(crate) buf_next: Box<[u8]>,
     pub(crate) buf_cur: Box<[u8]>,
@@ -173,14 +172,13 @@ pub(crate) struct BRootInfo {
 }
 
 impl BRootInfo {
-    pub fn new(path: KeyPathBuf, fb: FrontBack, root: &[u8]) -> Self {
+    pub fn new(fb: FrontBack, root: &[u8]) -> Self {
         let mut buf = vec![0; root.as_ref().len()].into_boxed_slice();
         buf.copy_from_slice(root.as_ref());
 
         let arena = from_bytes::<BNodeRootHeader>(root.as_ref()).arena.to_mem();
 
         Self {
-            path,
             fb,
             buf_next: buf.clone(),
             buf_cur: buf,
@@ -197,7 +195,7 @@ pub struct Txn<'a, B: BlockIo> {
     pub(crate) free: Vec<u64>,
     pub(crate) ops: KeyTrie<LockType>,
     pub(crate) flux: Flux<B>,
-    pub(crate) roots: BTreeMap<KeyPathBuf, BRootInfo>,
+    pub(crate) roots: KeyTrie<Option<BRootInfo>>,
 }
 
 impl<'a, B: BlockIo> Txn<'a, B> {
@@ -241,7 +239,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         let (pg_idx_1, pg1, pg_idx_2, _pg2) =
             read_root_w_retry(self.db, key, pg_idx_1, pg_idx_2, Duration::from_secs(1)).await?;
         let fb = FrontBack::new(pg_idx_1, pg_idx_2);
-        Ok(BRootInfo::new(key_path![].to_owned(), fb, pg1.as_ref()))
+        Ok(BRootInfo::new(fb, pg1.as_ref()))
     }
 
     pub(crate) async fn traverse_to(&self, key: &KeyPath) -> Result<(PgIdx, PgIdx)> {
@@ -256,7 +254,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         //     .into_boxed_slice();
         // cur.pop();
 
-        while cur.len() > 0 && !self.roots.contains_key(cur.as_path()) {
+        while cur.len() > 0 && self.roots.get(&cur).is_none() {
             stack.push(cur.as_path().into_iter().last().unwrap());
             cur.pop();
         }
@@ -298,7 +296,14 @@ impl<'a, B: BlockIo> Txn<'a, B> {
     // 3. swap buf root
     // 4. fysnc
     pub async fn commit(&mut self) -> Result<()> {
-        let lca = lca(self.roots.keys().map(|k| k.as_ref()));
+        let keys = self
+            .roots
+            .dfs_iter()
+            .filter(|(_k, v)| v.is_some())
+            .map(|(k, _v)| k)
+            .collect::<Vec<_>>();
+
+        let lca = lca(keys.iter().map(|k| k.as_ref()));
 
         // TODO: update intermediary roots in btrees (make sure they are in flux)
 
@@ -306,7 +311,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         self.db.bio.sync().await?;
 
         let mut wlock_keys =
-            collect_intermediary_decendants(lca.as_ref(), self.roots.keys().map(|k| k.as_ref()));
+            collect_intermediary_decendants(lca.as_ref(), keys.iter().map(|k| k.as_ref()));
         wlock_keys.reverse(); // aquired in bottom-up order
 
         let wlocks: Vec<_> = wlock_keys
