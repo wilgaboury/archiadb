@@ -7,10 +7,12 @@ use tokio::sync::Mutex;
 
 use crate::{
     bio::{BlockIo, BlockIoDefault, BlockIoRapidHash},
+    bll,
     bnode::BNodeRootHeader,
+    btree::{self, BTreeGetResult},
     defer::{Defer, DeferGuard},
     file::DbFile,
-    flux::Flux,
+    flux::{Flux, FluxBuf},
     galloc::{Galloc, galloc_recover},
     karc::Karc,
     key::{KeyPath, KeyPathBuf},
@@ -18,12 +20,13 @@ use crate::{
     lalloc::{Lalloc, LallocCtx},
     lock::{Lock, LockGuard, LockType},
     meta::MetaHandler,
+    ok_none,
     trie::{KeyTrie, KeyTrieNode},
     uint::PgIdx,
     uring::{BlockIoUring, DEFAULT_CQ_SIZE, DEFAULT_SQ_SIZE},
     util::{
-        FrontBack, LockVec, collect_intermediary_decendants, from_bytes, from_bytes_mut, lca,
-        read_root_w_retry,
+        FrontBack, LockVec, btree_header_version, collect_intermediary_decendants, from_bytes,
+        from_bytes_mut, lca, order_front_back, read_root_w_retry,
     },
 };
 
@@ -167,7 +170,6 @@ impl<'a, B: BlockIo> TxnBuilder<'a, B> {
             db: self.db,
             defer_guard,
             guards,
-            free: Vec::new(),
             ops: self.ops,
             flux: Flux::new(self.db.bio.clone()),
             roots: KeyTrie::new(),
@@ -201,12 +203,10 @@ impl BRootInfo {
 pub struct Txn<'a, B: BlockIo> {
     pub(crate) db: &'a DbInner<B>,
     pub(crate) defer_guard: DeferGuard<'a>,
-
     pub(crate) guards: LockVec<LockGuard>,
-    pub(crate) free: Vec<u64>,
     pub(crate) ops: KeyTrie<LockType>,
     pub(crate) flux: Flux<B>,
-    pub(crate) roots: KeyTrie<BRootInfo>,
+    pub(crate) roots: KeyTrie<BRootInfo>, // roots shared with other transactions will have incorrect front/back data
 }
 
 impl<'a, B: BlockIo> Txn<'a, B> {
@@ -256,32 +256,62 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         Ok(BRootInfo::new(fb, pg1.as_ref()))
     }
 
-    pub(crate) async fn traverse_to(&self, key: &KeyPath) -> Result<(PgIdx, PgIdx)> {
-        let mut stack = KeyPathBuf::new();
-        let mut cur = key.to_owned();
-        // let target = cur
-        //     .as_path()
-        //     .into_iter()
-        //     .last()
-        //     .ok_or_else(|| anyhow!("cannot read key of length zero"))?
-        //     .to_vec()
-        //     .into_boxed_slice();
-        // cur.pop();
-
-        while cur.len() > 0 && self.roots.get(&cur).is_none() {
-            stack.push(cur.as_path().into_iter().last().unwrap());
-            cur.pop();
-        }
-
-        todo!()
-    }
-
-    pub async fn read(&self, _path: &KeyPath) -> Result<&[u8]> {
+    pub async fn read(&self, path: impl AsRef<KeyPath>) -> Result<Option<Box<[u8]>>> {
         self.ops
-            .validate_read(_path)
+            .validate_read(path.as_ref())
             .context("read validation failed")?;
 
-        todo!()
+        let mut key_iter = path.as_ref().into_iter().peekable();
+        let mut mem_root = ok_none!(self.roots.root.as_ref());
+        while let Some(key) = key_iter.peek() {
+            if let Some(next) = mem_root.children.get(*key) {
+                mem_root = next;
+                key_iter.next();
+            } else {
+                return Ok(None);
+            }
+        }
+
+        let mut root_buf: FluxBuf<B>;
+        let mut root = mem_root.value.buf_next.as_ref();
+        while let Some(key) = key_iter.peek() {
+            let mut ret: Option<BTreeGetResult> = None;
+            btree::get(key, root, &self.flux, &mut ret).await?;
+
+            if let Some(ret) = ret {
+                key_iter.next();
+                match ret {
+                    BTreeGetResult::BTree { pg_idx_1, pg_idx_2 } => {
+                        let p1 = self.flux.read(pg_idx_1).await?;
+                        let p2 = self.flux.read(pg_idx_2).await?;
+                        let (_, buf, _, _) =
+                            order_front_back((), p1, (), p2, btree_header_version)?;
+                        root_buf = buf;
+                        root = root_buf.as_ref();
+                    }
+                    BTreeGetResult::ValueEmbedded { value_buf, len } => {
+                        if key_iter.peek().is_none() {
+                            return Ok(Some(value_buf[0..len].to_vec().into_boxed_slice()));
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    BTreeGetResult::ValueLinkedList { pg_idx, len } => {
+                        if key_iter.peek().is_none() {
+                            let mut value_buf = vec![0u8; len as usize].into_boxed_slice();
+                            bll::read(&self.flux, pg_idx, &mut value_buf).await?;
+                            return Ok(Some(value_buf));
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+
+        Ok(None)
     }
 
     pub async fn write(&mut self, path: &KeyPath, _value: &[u8]) -> Result<()> {

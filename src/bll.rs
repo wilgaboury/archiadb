@@ -31,7 +31,7 @@ pub(crate) async fn create<'a, 'b, B: BlockIo>(
 }
 
 pub(crate) async fn read<B: BlockIo>(
-    flux: &mut Flux<B>,
+    flux: &Flux<B>,
     mut pg_idx: u64,
     buf: &mut [u8],
 ) -> Result<()> {

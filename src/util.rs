@@ -24,6 +24,16 @@ use crate::{
 };
 
 #[macro_export]
+macro_rules! ok_none {
+    ($e:expr) => {
+        match $e {
+            Some(v) => v,
+            None => return Ok(None),
+        }
+    };
+}
+
+#[macro_export]
 macro_rules! const_assert {
     ($($arg:tt)*) => {
         const _: () = assert!($($arg)*);

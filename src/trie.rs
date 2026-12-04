@@ -12,7 +12,7 @@ use crate::{
 
 /// Benefit of tries is that it automatically merges common prefixes, detects conflicts, and is sorted for locking.
 pub(crate) struct KeyTrie<T> {
-    root: Option<KeyTrieNode<T>>,
+    pub(crate) root: Option<KeyTrieNode<T>>,
 }
 
 pub(crate) struct KeyTrieNode<T> {

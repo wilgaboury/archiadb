@@ -85,6 +85,16 @@ impl KeyPathBuf {
         }
     }
 
+    pub fn pop_front(&mut self) {
+        if self.len() == 0 {
+            eprintln!("Cannot pop from empty key path buf")
+        } else {
+            self.data[0] -= 1;
+            let key_len = self.data[1] as usize;
+            self.data.drain(1..(1 + key_len));
+        }
+    }
+
     pub fn as_path(&self) -> &KeyPath {
         unsafe { &*(self.data.as_slice() as *const [u8] as *const KeyPath) }
     }

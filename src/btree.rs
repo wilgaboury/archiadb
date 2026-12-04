@@ -337,7 +337,7 @@ impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
     }
 }
 
-async fn get<B: BlockIo>(
+pub(crate) async fn get<B: BlockIo>(
     key: &[u8],
     root: &[u8],
     flux: &Flux<B>,
