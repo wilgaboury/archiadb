@@ -5,20 +5,39 @@ use crate::{
         BNodeHeader, BNodeKind, BNodeRootHeader, get_page_ptr, get_value_leaf, in_pg_len,
         in_pg_size_of,
     },
-    db::PageKind::{self, FreeList},
     lalloc::{FreeListHeader, idxs_per_fl_page, read_fl_idx},
     meta::Meta,
     uint::{PgIdx, PgIdxDisk},
     util::{ChecksumDisk, btree_header_version, from_bytes, meta_header_version, order_front_back},
 };
 
+#[repr(u8)]
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub(crate) enum PageVisitKind {
+    BTreeRoot { is_canonical: bool },
+    BTreeInner,
+    BTreeLeaf,
+    FreeList,
+    ValueList,
+    Meta { is_canonical: bool },
+}
+
 pub(crate) enum PageVisitData<'a> {
     Full {
-        kind: PageKind, // find a way to signify cannonical vs non-cannonical
+        kind: PageVisitKind, // find a way to signify cannonical vs non-cannonical
         idx: PgIdx,
         buf: &'a [u8],
     },
     Free(PgIdx),
+}
+
+impl<'a> PageVisitData<'a> {
+    pub(crate) fn idx(&self) -> PgIdx {
+        match self {
+            PageVisitData::Full { idx, .. } => *idx,
+            PageVisitData::Free(idx) => *idx,
+        }
+    }
 }
 
 pub(crate) async fn visit_pages_db<R, B, C>(read: &mut R, callback: &mut C) -> Result<()>
@@ -29,18 +48,21 @@ where
 {
     let m1 = read(0).await?;
     let m2 = read(1).await?;
+    let (mc_idx, meta_buf, _, _) = order_front_back(0, &m1, 1, &m2, meta_header_version)?;
     callback(PageVisitData::Full {
-        kind: PageKind::Meta,
+        kind: PageVisitKind::Meta {
+            is_canonical: mc_idx == 0,
+        },
         idx: 0,
         buf: m1.as_ref(),
     });
     callback(PageVisitData::Full {
-        kind: PageKind::Meta,
+        kind: PageVisitKind::Meta {
+            is_canonical: mc_idx == 1,
+        },
         idx: 1,
         buf: m2.as_ref(),
     });
-
-    let (_, meta_buf, _, _) = order_front_back((), m1, (), m2, meta_header_version)?;
 
     let meta = from_bytes::<Meta>(meta_buf.as_ref());
     visit_pages_btree_root(meta.root1(), meta.root2(), read, callback).await?;
@@ -61,17 +83,23 @@ where
 {
     let r1 = read(root_idx_1).await?;
     let r2 = read(root_idx_2).await?;
+    let (root_idx, root_buf, _, _) =
+        order_front_back(root_idx_1, &r1, root_idx_2, &r2, btree_header_version)?;
+
     callback(PageVisitData::Full {
-        kind: PageKind::BTreeRoot,
+        kind: PageVisitKind::BTreeRoot {
+            is_canonical: root_idx == root_idx_1,
+        },
         idx: root_idx_1,
         buf: r1.as_ref(),
     });
     callback(PageVisitData::Full {
-        kind: PageKind::BTreeRoot,
+        kind: PageVisitKind::BTreeRoot {
+            is_canonical: root_idx == root_idx_2,
+        },
         idx: root_idx_2,
         buf: r2.as_ref(),
     });
-    let (_, root_buf, _, _) = order_front_back((), r1, (), r2, btree_header_version)?;
     let root = from_bytes::<BNodeRootHeader>(root_buf.as_ref());
 
     if root.arena.is_valid() {
@@ -87,7 +115,7 @@ where
     while next != 0 {
         let fl_buf = read(next).await?;
         callback(PageVisitData::Full {
-            kind: FreeList,
+            kind: PageVisitKind::FreeList,
             idx: next,
             buf: fl_buf.as_ref(),
         });
@@ -126,8 +154,8 @@ where
 
     let page_kind = match from_bytes::<BNodeHeader>(buf.as_ref()).kind {
         BNodeKind::Root => panic!("cannot be called on root"),
-        BNodeKind::Inner => PageKind::BTreeInner,
-        BNodeKind::Leaf => PageKind::BTreeLeaf,
+        BNodeKind::Inner => PageVisitKind::BTreeInner,
+        BNodeKind::Leaf => PageVisitKind::BTreeLeaf,
     };
     callback(PageVisitData::Full {
         kind: page_kind,
@@ -163,7 +191,7 @@ where
                             as usize;
                         while pg_idx != 0 {
                             callback(PageVisitData::Full {
-                                kind: PageKind::ValueList,
+                                kind: PageVisitKind::ValueList,
                                 idx: pg_idx,
                                 buf: buf.as_ref(),
                             });

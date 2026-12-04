@@ -10,10 +10,11 @@ use crate::{
     },
     btree::{ScanBoundry::Open, ScanState::End},
     flux::{Flux, FluxBuf},
-    key::{KeyBuf, KeyPathBuf},
+    key::KeyBuf,
     lalloc::{LallocCtx, lalloc},
     uint::{InPgIdx, PgIdx, PgIdxDisk},
     util::{ChecksumDisk, from_bytes, from_bytes_mut},
+    visit::{PageVisitData, visit_pages_btree_root},
 };
 
 enum UpsertSplitResult<B: BlockIo> {
@@ -695,31 +696,27 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
 ) -> Result<()> {
     let value = get_value_leaf(leaf_buf, idx);
     match value {
-        LeafValueGetResult::Btree {
-            pg_idx_1: _,
-            pg_idx_2: _,
-        } => {
+        LeafValueGetResult::Btree { pg_idx_1, pg_idx_2 } => {
+            // TODO: this needs testing
+            visit_pages_btree_root(
+                pg_idx_1,
+                pg_idx_2,
+                &mut |idx| ctx.bio.read(idx),
+                &mut |data| {
+                    flux.remove(data.idx());
+
+                    match data {
+                        PageVisitData::Full { idx, .. } => {
+                            ctx.roots.value.lalloc.deferred.push(idx)
+                        }
+                        PageVisitData::Free(idx) => ctx.roots.value.lalloc.free.push(idx),
+                    }
+                },
+            )
+            .await?;
+
             let key = get_key_leaf(leaf_buf, idx);
-
-            let mut path = KeyPathBuf::new();
-            path.push(key);
-
-            let root = ctx.roots.value.buf_next.as_ref().to_owned();
-            let mut scan = Scan::new(&root, ScanRange::ALL, ScanDirection::Ascending, flux);
-
-            while let Some((key, value)) = scan.next().await? {
-                if let BTreeGetResult::BTree {
-                    pg_idx_1: _,
-                    pg_idx_2: _,
-                } = value
-                {
-                    path.push(key.as_slice());
-
-                    path.pop();
-                }
-            }
-
-            todo!("this is going to suck to implement");
+            ctx.roots.children.remove(key);
         }
         LeafValueGetResult::ValueEmbedded { loc: _, len: _ } => {
             // no-op

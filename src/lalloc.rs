@@ -110,9 +110,9 @@ pub(crate) struct Lalloc {
     arena: Arena,
     orig_next: PgIdx,
 
-    clean: Option<PgIdx>, // pointer to unmodified tail of free list
-    free: Vec<PgIdx>,     // usable pointers
-    deferred: Vec<PgIdx>, // freed pgs and ones that fail the deffered set check
+    clean: Option<PgIdx>,            // pointer to unmodified tail of free list
+    pub(crate) free: Vec<PgIdx>,     // usable pointers
+    pub(crate) deferred: Vec<PgIdx>, // freed pgs and ones that fail the deffered set check
 }
 
 impl Lalloc {

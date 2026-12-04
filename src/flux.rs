@@ -123,6 +123,10 @@ impl<B: BlockIo> Flux<B> {
     pub(crate) fn clear(&mut self) {
         self.inner.borrow_mut().map.clear();
     }
+
+    pub(crate) fn remove(&mut self, idx: PgIdx) {
+        self.inner.borrow_mut().map.remove(&idx);
+    }
 }
 
 #[derive(Debug)]

@@ -17,7 +17,7 @@ pub(crate) struct KeyTrie<T> {
 
 pub(crate) struct KeyTrieNode<T> {
     pub(crate) value: T,
-    children: BTreeMap<Box<[u8]>, KeyTrieNode<T>>,
+    pub(crate) children: BTreeMap<Box<[u8]>, KeyTrieNode<T>>,
 }
 
 impl<T> KeyTrie<T> {

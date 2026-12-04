@@ -35,7 +35,6 @@ pub(crate) enum PageKind {
     BTreeLeaf,
     FreeList,
     ValueList,
-    Meta = 255, // reserved, not actually used on-disk
 }
 
 #[derive(Debug, Clone)]
