@@ -142,7 +142,7 @@ pub(crate) fn meta_header_version<P: AsRef<[u8]>>(pg: &P) -> u64 {
 
 pub(crate) async fn read_root_w_retry<B: BlockIo>(
     db: &DbInner<B>,
-    key: &KeyPath,
+    key: impl AsRef<KeyPath>,
     pg_idx1: PgIdx,
     pg_idx2: PgIdx,
     timeout: Duration,
@@ -156,7 +156,7 @@ pub(crate) async fn read_root_w_retry<B: BlockIo>(
         }
     }
 
-    let carc = db.write_locks.get(key.to_owned());
+    let carc = db.write_locks.get(key.as_ref().to_owned());
     let _gaurd = carc.lock().await;
     let pg1 = db.bio.read_unchecked(pg_idx1).await?;
     let pg2 = db.bio.read_unchecked(pg_idx2).await?;

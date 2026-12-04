@@ -12,7 +12,7 @@ use crate::{
     btree::{self, BTreeGetResult},
     defer::{Defer, DeferGuard},
     file::DbFile,
-    flux::{Flux, FluxBuf},
+    flux::Flux,
     galloc::{Galloc, galloc_recover},
     karc::Karc,
     key::{KeyPath, KeyPathBuf},
@@ -25,8 +25,8 @@ use crate::{
     uint::PgIdx,
     uring::{BlockIoUring, DEFAULT_CQ_SIZE, DEFAULT_SQ_SIZE},
     util::{
-        FrontBack, LockVec, btree_header_version, collect_intermediary_decendants, from_bytes,
-        from_bytes_mut, lca, order_front_back, read_root_w_retry,
+        FrontBack, LockVec, collect_intermediary_decendants, from_bytes, from_bytes_mut, lca,
+        read_root_w_retry,
     },
 };
 
@@ -261,31 +261,38 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             .validate_read(path.as_ref())
             .context("read validation failed")?;
 
+        let mut path_buf = KeyPathBuf::new();
         let mut key_iter = path.as_ref().into_iter().peekable();
         let mut mem_root = ok_none!(self.roots.root.as_ref());
         while let Some(key) = key_iter.peek() {
             if let Some(next) = mem_root.children.get(*key) {
                 mem_root = next;
+                path_buf.push(key);
                 key_iter.next();
             } else {
                 return Ok(None);
             }
         }
 
-        let mut root_buf: FluxBuf<B>;
+        let mut root_buf: B::Buf;
         let mut root = mem_root.value.buf_next.as_ref();
         while let Some(key) = key_iter.peek() {
             let mut ret: Option<BTreeGetResult> = None;
             btree::get(key, root, &self.flux, &mut ret).await?;
 
             if let Some(ret) = ret {
+                path_buf.push(key);
                 key_iter.next();
                 match ret {
                     BTreeGetResult::BTree { pg_idx_1, pg_idx_2 } => {
-                        let p1 = self.flux.read(pg_idx_1).await?;
-                        let p2 = self.flux.read(pg_idx_2).await?;
-                        let (_, buf, _, _) =
-                            order_front_back((), p1, (), p2, btree_header_version)?;
+                        let (_, buf, _, _) = read_root_w_retry(
+                            self.db,
+                            &path_buf,
+                            pg_idx_1,
+                            pg_idx_2,
+                            Duration::from_millis(500),
+                        )
+                        .await?;
                         root_buf = buf;
                         root = root_buf.as_ref();
                     }
