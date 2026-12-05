@@ -1,6 +1,6 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Ok, Result, anyhow, bail};
 use bon::bon;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 use crate::{
     bio::{BlockIo, BlockIoDefault, BlockIoRapidHash},
     bll,
-    bnode::BNodeRootHeader,
+    bnode::{BNodeRootHeader, LeafValue},
     btree::{self, BTreeGetResult},
     defer::{Defer, DeferGuard},
     file::DbFile,
@@ -20,7 +20,6 @@ use crate::{
     lalloc::{Lalloc, LallocCtx},
     lock::{Lock, LockGuard, LockType},
     meta::MetaHandler,
-    ok_none,
     trie::{KeyTrie, KeyTrieNode},
     uint::PgIdx,
     uring::{BlockIoUring, DEFAULT_CQ_SIZE, DEFAULT_SQ_SIZE},
@@ -200,6 +199,20 @@ impl BRootInfo {
     }
 }
 
+pub enum WriteValue<'a> {
+    BTree,
+    Data(&'a [u8]),
+}
+
+impl<'a> WriteValue<'a> {
+    pub(crate) fn to_upsert(self) -> LeafValue<'a> {
+        match self {
+            WriteValue::BTree => todo!(),
+            WriteValue::Data(data) => LeafValue::Value(data),
+        }
+    }
+}
+
 pub struct Txn<'a, B: BlockIo> {
     pub(crate) db: &'a DbInner<B>,
     pub(crate) defer_guard: DeferGuard<'a>,
@@ -263,7 +276,10 @@ impl<'a, B: BlockIo> Txn<'a, B> {
 
         let mut path_buf = KeyPathBuf::new();
         let mut key_iter = path.as_ref().into_iter().peekable();
-        let mut mem_root = ok_none!(self.roots.root.as_ref());
+        let mut mem_root = match self.roots.root.as_ref() {
+            Some(root) => root,
+            None => return Ok(None),
+        };
         while let Some(key) = key_iter.peek() {
             if let Some(next) = mem_root.children.get(*key) {
                 mem_root = next;
@@ -321,12 +337,69 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         Ok(None)
     }
 
-    pub async fn write(&mut self, path: &KeyPath, _value: &[u8]) -> Result<()> {
+    pub async fn write(&mut self, path: &KeyPath, _value: WriteValue<'_>) -> Result<()> {
         self.ops
             .validate_write(path)
             .context("write validation failed")?;
 
-        todo!()
+        let mut path_buf = KeyPathBuf::new();
+        let mut key_iter = path.as_ref().into_iter().peekable();
+        let mut mem_root = match self.roots.root.as_mut() {
+            Some(root) => root,
+            None => {
+                let (root1, buf, root2, _) = read_root_w_retry(
+                    self.db,
+                    &path_buf,
+                    self.db.meta.root1(),
+                    self.db.meta.root2(),
+                    Duration::from_millis(500),
+                )
+                .await?;
+                let root_info = BRootInfo::new(FrontBack::new(root1, root2), buf.as_ref());
+                self.roots.root = Some(KeyTrieNode::new(root_info));
+                self.roots.root.as_mut().unwrap()
+            }
+        };
+        while let Some(key) = key_iter.next() {
+            path_buf.push(key);
+
+            if mem_root.children.contains_key(key) {
+                let next = mem_root.children.get_mut(key).unwrap();
+                mem_root = next;
+            } else {
+                let mut ret: Option<BTreeGetResult> = None;
+                btree::get(key, &mem_root.value.buf_next.as_ref(), &self.flux, &mut ret).await?;
+
+                if key_iter.peek().is_some() {
+                    match ret {
+                        Some(BTreeGetResult::BTree { pg_idx_1, pg_idx_2 }) => {
+                            let (root1, buf, root2, _) = read_root_w_retry(
+                                self.db,
+                                &path_buf,
+                                pg_idx_1,
+                                pg_idx_2,
+                                Duration::from_millis(500),
+                            )
+                            .await?;
+                            let root_info =
+                                BRootInfo::new(FrontBack::new(root1, root2), buf.as_ref());
+                            mem_root.children.insert(
+                                key.to_vec().into_boxed_slice(),
+                                KeyTrieNode::new(root_info),
+                            );
+                            mem_root = mem_root.children.get_mut(key).unwrap();
+                            path_buf.push(key);
+                            key_iter.next();
+                        }
+                        _ => bail!("write failed, key path does not exist in btree"),
+                    }
+                } else {
+                    todo!()
+                }
+            }
+        }
+
+        bail!("write failed, key path does not exist in btree");
     }
 
     pub async fn scan(
