@@ -9,9 +9,11 @@ use crate::{
         remaining_bytes, remove_at_inner, root_to_inner, search_inner, search_leaf, write_page_ptr,
     },
     btree::{ScanBoundry::Open, ScanState::End},
+    db::TxnRoot,
     flux::{Flux, FluxBuf},
     key::KeyBuf,
     lalloc::{LallocCtx, lalloc},
+    trie::KeyTrieNodeChildren,
     uint::{InPgIdx, PgIdx, PgIdxDisk},
     util::{ChecksumDisk, from_bytes, from_bytes_mut},
     visit::{PageVisitData, visit_pages_btree_root},
@@ -449,23 +451,34 @@ async fn get_path<B: BlockIo>(
 async fn upsert<'a, 'b, B: BlockIo>(
     key: &[u8],
     value: LeafValue<'_>,
+    root: &mut [u8],
+    txn_roots: &mut KeyTrieNodeChildren<TxnRoot>,
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
 ) -> Result<()> {
-    assert!(ctx.roots.value.buf_next.as_ref().header().kind == BNodeKind::Root);
+    assert!(root.header().kind == BNodeKind::Root);
 
     // new btree, empty root node
     {
-        let header = from_bytes_mut::<BNodeRootHeader>(ctx.roots.value.buf_next.as_mut());
+        let header = from_bytes_mut::<BNodeRootHeader>(root);
         if header.node.len() == 0 {
             let mut buf = flux.buf();
             let header = from_bytes_mut::<BNodeHeader>(buf.as_mut());
             header.init(BNodeKind::Leaf);
 
-            let ret = upsert_leaf(SearchResult::Insert(0), buf, key, value, ctx, flux).await?;
+            let ret = upsert_leaf(
+                SearchResult::Insert(0),
+                buf,
+                key,
+                value,
+                txn_roots,
+                ctx,
+                flux,
+            )
+            .await?;
             match ret {
                 PrevUpsertSplitResult::Single(child) => {
-                    insert_init_at_inner(ctx.roots.value.buf_next.as_mut(), child);
+                    insert_init_at_inner(root.as_mut(), child);
                 }
                 _ => {
                     // no-op - new empty node, should never split
@@ -476,11 +489,11 @@ async fn upsert<'a, 'b, B: BlockIo>(
         }
     }
 
-    let (root_search, mut path) = get_path(key, ctx.roots.value.buf_next.as_ref(), flux).await?;
+    let (root_search, mut path) = get_path(key, root, flux).await?;
 
     let (leaf_search, leaf_buf) = path.pop().unwrap();
 
-    let mut split = upsert_leaf(leaf_search, leaf_buf, key, value, ctx, flux).await?;
+    let mut split = upsert_leaf(leaf_search, leaf_buf, key, value, txn_roots, ctx, flux).await?;
 
     while !path.is_empty() {
         let (search, mut buf) = path.pop().unwrap();
@@ -490,7 +503,7 @@ async fn upsert<'a, 'b, B: BlockIo>(
             .await?
     }
 
-    upsert_root(split, root_search, flux, ctx).await?;
+    upsert_root(split, root_search, root, flux, ctx).await?;
 
     Ok(())
 }
@@ -500,6 +513,7 @@ async fn upsert_leaf<'a, 'b, B: BlockIo>(
     mut fbuf: FluxBuf<B>,
     key: &[u8],
     value: LeafValue<'_>,
+    txn_roots: &mut KeyTrieNodeChildren<TxnRoot>,
     ctx: &mut LallocCtx<'a, 'b, B>,
     flux: &mut Flux<B>,
 ) -> Result<PrevUpsertSplitResult> {
@@ -511,7 +525,7 @@ async fn upsert_leaf<'a, 'b, B: BlockIo>(
         if let SearchResult::Exact(idx) = search
             && fbuf.as_ref().header().len() > 0
         {
-            remove_at_leaf(fbuf.as_mut(), idx, flux, ctx).await?;
+            remove_at_leaf(fbuf.as_mut(), idx, txn_roots, flux, ctx).await?;
         }
         insert_at_leaf(fbuf.as_mut(), search.idx(), key, &value);
         let pg_idx = flux.write(fbuf, || lalloc(ctx)).await?;
@@ -540,7 +554,7 @@ async fn upsert_leaf<'a, 'b, B: BlockIo>(
             };
 
             if let SearchResult::Exact(_) = search {
-                remove_at_leaf(insert.as_mut(), idx, flux, ctx).await?;
+                remove_at_leaf(insert.as_mut(), idx, txn_roots, flux, ctx).await?;
             }
 
             insert_at_leaf(insert.as_mut(), idx, key, &value);
@@ -585,6 +599,7 @@ async fn upsert_inner<'a, 'b, B: BlockIo>(
 async fn upsert_root<'a, 'b, B: BlockIo>(
     split: PrevUpsertSplitResult,
     search: SearchResult,
+    root: &mut [u8],
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
 ) -> Result<()> {
@@ -592,24 +607,16 @@ async fn upsert_root<'a, 'b, B: BlockIo>(
 
     match split {
         PrevUpsertSplitResult::Single(pg_idx) => {
-            write_page_ptr(ctx.roots.value.buf_next.as_mut(), search_idx, pg_idx);
+            write_page_ptr(root, search_idx, pg_idx);
         }
         PrevUpsertSplitResult::Split(left, split, right) => {
-            let can_insert = remaining_bytes(ctx.roots.value.buf_next.as_ref())
+            let can_insert = remaining_bytes(root)
                 > in_pg_size_of::<PgIdxDisk>() + in_pg_len(&split) + in_pg_size_of::<SlotDisk>();
             if can_insert {
-                insert_at_inner(
-                    ctx.roots.value.buf_next.as_mut(),
-                    search_idx,
-                    left,
-                    &split,
-                    right,
-                );
+                insert_at_inner(root, search_idx, left, &split, right);
             } else {
                 let mut target = flux.buf();
-                target
-                    .as_mut()
-                    .copy_from_slice(ctx.roots.value.buf_next.as_ref());
+                target.as_mut().copy_from_slice(root);
                 root_to_inner(target.as_mut());
 
                 let ret =
@@ -620,10 +627,9 @@ async fn upsert_root<'a, 'b, B: BlockIo>(
 
                 match ret {
                     PrevUpsertSplitResult::Split(left, split, right) => {
-                        let header =
-                            from_bytes_mut::<BNodeRootHeader>(ctx.roots.value.buf_next.as_mut());
+                        let header = from_bytes_mut::<BNodeRootHeader>(root);
                         header.node.len.set(0);
-                        insert_at_inner(ctx.roots.value.buf_next.as_mut(), 0, left, &split, right);
+                        insert_at_inner(root, 0, left, &split, right);
                     }
                     _ => {
                         // no-op, should never get here
@@ -691,13 +697,14 @@ async fn upsert_split_inner<'a, 'b, B: BlockIo>(
 async fn remove_at_leaf<'a, 'b, B: BlockIo>(
     leaf_buf: &mut [u8],
     idx: InPgIdx,
+    txn_roots: &mut KeyTrieNodeChildren<TxnRoot>,
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
 ) -> Result<()> {
     let value = get_value_leaf(leaf_buf, idx);
     match value {
         LeafValueGetResult::Btree { pg_idx_1, pg_idx_2 } => {
-            // TODO: this needs testing
+            // TODO: this needs to be converted to using flux, since entire tree could have been allocated during this transaction
             visit_pages_btree_root(
                 pg_idx_1,
                 pg_idx_2,
@@ -706,17 +713,15 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
                     flux.remove(data.idx());
 
                     match data {
-                        PageVisitData::Full { idx, .. } => {
-                            ctx.roots.value.lalloc.deferred.push(idx)
-                        }
-                        PageVisitData::Free(idx) => ctx.roots.value.lalloc.free.push(idx),
+                        PageVisitData::Full { idx, .. } => ctx.root.lalloc.deferred.push(idx),
+                        PageVisitData::Free(idx) => ctx.root.lalloc.free.push(idx),
                     }
                 },
             )
             .await?;
 
             let key = get_key_leaf(leaf_buf, idx);
-            ctx.roots.children.remove(key);
+            txn_roots.remove(key);
         }
         LeafValueGetResult::ValueEmbedded { loc: _, len: _ } => {
             // no-op
@@ -746,14 +751,16 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
 
 async fn delete<'a, 'b, B: BlockIo>(
     key: &[u8],
+    root: &mut [u8],
+    txn_roots: &mut KeyTrieNodeChildren<TxnRoot>,
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
 ) -> Result<()> {
-    let (root_search, mut path) = get_path(key, ctx.roots.value.buf_next.as_ref(), flux).await?;
+    let (root_search, mut path) = get_path(key, root, flux).await?;
 
     let (leaf_search, mut leaf_buf) = path.pop().unwrap();
 
-    remove_at_leaf(leaf_buf.as_mut(), leaf_search.idx(), flux, ctx).await?;
+    remove_at_leaf(leaf_buf.as_mut(), leaf_search.idx(), txn_roots, flux, ctx).await?;
 
     let mut maybe_pg = if leaf_buf.as_ref().header().len() == 0 {
         leaf_buf.free(flux, ctx);
@@ -784,12 +791,12 @@ async fn delete<'a, 'b, B: BlockIo>(
     }
 
     if let Some(pg) = maybe_pg {
-        let cur_pg = get_page_ptr(ctx.roots.value.buf_next.as_ref(), root_search.pg_idx());
+        let cur_pg = get_page_ptr(root, root_search.pg_idx());
         if pg != cur_pg {
-            write_page_ptr(ctx.roots.value.buf_next.as_mut(), root_search.pg_idx(), pg);
+            write_page_ptr(root, root_search.pg_idx(), pg);
         }
     } else {
-        remove_at_inner(ctx.roots.value.buf_next.as_mut(), root_search.pg_idx());
+        remove_at_inner(root, root_search.pg_idx());
     }
 
     Ok(())
@@ -805,12 +812,17 @@ mod tests {
 
     use crate::{
         bio::{BlockIo, BlockIoMemory, BlockIoRapidHash},
-        bnode::{self, BNodeHeader, BNodeKind, BNodeRootHeader, LeafValue, LeafValueEncoded},
+        bnode::{
+            self, BNodeHeader,
+            BNodeKind::{self},
+            BNodeRootHeader, LeafValue, LeafValueEncoded,
+        },
         btree::{BTreeGetResult, Scan, ScanBoundry, ScanDirection, ScanRange, delete, get, upsert},
         defer::Defer,
         flux::Flux,
         key::KeyBuf,
-        test::{commit_btree_root, init_basic_mem_db, shuffle, validate_reachability_db},
+        test::{commit_btree_root_w_lalloc, init_basic_mem_db, shuffle, validate_reachability_db},
+        trie::KeyTrieNodeChildren,
         uring::MIN_PAGE_SIZE,
         util::from_bytes_mut,
     };
@@ -1021,10 +1033,10 @@ mod tests {
         let bio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
         let defer = Defer::new();
         let mut test_ctx = init_basic_mem_db(&bio, 0, &defer).await?;
+        let mut root = test_ctx.root.buf.clone();
+        let mut txn_roots = KeyTrieNodeChildren::new();
         let mut flux = Flux::new(bio.clone());
-
         let mut rng = StdRng::seed_from_u64(192347928);
-
         let mut map = HashMap::new();
 
         {
@@ -1033,16 +1045,32 @@ mod tests {
                 let key = random_alphanumeric_bytes(&mut rng);
                 let value = random_alphanumeric_bytes(&mut rng);
 
-                upsert(&key, LeafValue::Value(&value), &mut flux, &mut ctx).await?;
+                upsert(
+                    &key,
+                    LeafValue::Value(&value),
+                    &mut root,
+                    &mut txn_roots,
+                    &mut flux,
+                    &mut ctx,
+                )
+                .await?;
 
                 if rng.gen_bool(0.5) {
-                    upsert(&key, LeafValue::Value(&value), &mut flux, &mut ctx).await?;
+                    upsert(
+                        &key,
+                        LeafValue::Value(&value),
+                        &mut root,
+                        &mut txn_roots,
+                        &mut flux,
+                        &mut ctx,
+                    )
+                    .await?;
                 }
 
                 map.insert(key, value);
 
                 // for (_i, (key, value)) in map.iter().enumerate() {
-                //     if let Some(found) = get(&key, ctx.roots.value.buf.as_ref(), &mut flux).await? {
+                //     if let Some(found) = get(&key, ctx.root.buf.as_ref(), &mut flux).await? {
                 //         if let BtreeGetResult::ValueEmbedded { buf, loc, len } = found {
                 //             assert_eq!(value, &buf.as_ref()[loc..loc + len])
                 //         } else {
@@ -1058,13 +1086,7 @@ mod tests {
             let mut get_result = None;
 
             for (_i, (key, value)) in map.iter().enumerate() {
-                get(
-                    &key,
-                    ctx.roots.value.buf_next.as_ref(),
-                    &mut flux,
-                    &mut get_result,
-                )
-                .await?;
+                get(&key, &root, &flux, &mut get_result).await?;
 
                 if let Some(found) = &get_result {
                     if let BTreeGetResult::ValueEmbedded { value_buf, len } = found {
@@ -1081,7 +1103,7 @@ mod tests {
         validate_reachability_db(&bio).await?;
         {
             let mut ctx = test_ctx.ctx();
-            commit_btree_root(&mut ctx, &mut flux).await?;
+            commit_btree_root_w_lalloc(&mut root, &mut ctx, &mut flux).await?;
         }
         validate_reachability_db(&bio).await?;
 
@@ -1093,10 +1115,10 @@ mod tests {
         let bio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
         let defer = Defer::new();
         let mut test_ctx = init_basic_mem_db(&bio, 0, &defer).await?;
+        let mut root = test_ctx.root.buf.clone();
+        let mut txn_roots = KeyTrieNodeChildren::new();
         let mut flux = Flux::new(bio.clone());
-
         let mut rng = StdRng::seed_from_u64(9563820);
-
         let mut map = HashMap::new();
 
         {
@@ -1105,7 +1127,15 @@ mod tests {
                 let key = random_alphanumeric_bytes(&mut rng);
                 let value = random_alphanumeric_bytes(&mut rng);
 
-                upsert(&key, LeafValue::Value(&value), &mut flux, &mut ctx).await?;
+                upsert(
+                    &key,
+                    LeafValue::Value(&value),
+                    &mut root,
+                    &mut txn_roots,
+                    &mut flux,
+                    &mut ctx,
+                )
+                .await?;
 
                 map.insert(key, value);
             }
@@ -1124,14 +1154,8 @@ mod tests {
                 let key = &keys[i];
 
                 map.remove(key);
-                delete(key, &mut flux, &mut ctx).await?;
-                get(
-                    key,
-                    ctx.roots.value.buf_next.as_ref(),
-                    &mut flux,
-                    &mut get_result,
-                )
-                .await?;
+                delete(key, &mut root, &mut txn_roots, &mut flux, &mut ctx).await?;
+                get(key, &root, &flux, &mut get_result).await?;
 
                 if let Some(_) = &get_result {
                     panic!("expected key to be gone: {}", str::from_utf8(key)?);
@@ -1139,13 +1163,7 @@ mod tests {
             }
 
             for (_i, (key, value)) in map.iter().enumerate() {
-                get(
-                    key,
-                    ctx.roots.value.buf_next.as_ref(),
-                    &mut flux,
-                    &mut get_result,
-                )
-                .await?;
+                get(key, &root, &flux, &mut get_result).await?;
 
                 if let Some(found) = &get_result {
                     if let BTreeGetResult::ValueEmbedded { value_buf, len } = found {
@@ -1162,7 +1180,7 @@ mod tests {
         validate_reachability_db(&bio).await?;
         {
             let mut ctx = test_ctx.ctx();
-            commit_btree_root(&mut ctx, &mut flux).await?;
+            commit_btree_root_w_lalloc(&mut root, &mut ctx, &mut flux).await?;
         }
         validate_reachability_db(&bio).await?;
 
@@ -1181,6 +1199,8 @@ mod tests {
         let bio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
         let defer = Defer::new();
         let mut test_ctx = init_basic_mem_db(&bio, 0, &defer).await?;
+        let mut root = test_ctx.root.buf.clone();
+        let mut txn_roots = KeyTrieNodeChildren::new();
         let mut flux = Flux::new(bio.clone());
         let mut buf: [u8; size_of::<u64>()];
 
@@ -1221,7 +1241,15 @@ mod tests {
             let mut i = 4;
             while i <= 20_000 {
                 buf = u64::to_be_bytes(i);
-                upsert(&buf, LeafValue::Value(&buf), &mut flux, &mut ctx).await?;
+                upsert(
+                    &buf,
+                    LeafValue::Value(&buf),
+                    &mut root,
+                    &mut txn_roots,
+                    &mut flux,
+                    &mut ctx,
+                )
+                .await?;
                 i += 2;
             }
         }
@@ -1230,7 +1258,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1240,7 +1268,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Inclusive(int_to_key(3)), ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1250,7 +1278,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Inclusive(int_to_key(4)), ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1260,7 +1288,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Exclusive(int_to_key(4)), ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1270,7 +1298,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Inclusive(int_to_key(5)), ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1280,7 +1308,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Exclusive(int_to_key(5)), ScanBoundry::Open),
                 ScanDirection::Ascending,
                 &flux,
@@ -1290,7 +1318,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(
                     ScanBoundry::Open,
                     ScanBoundry::Inclusive(int_to_key(20_000)),
@@ -1303,7 +1331,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(
                     ScanBoundry::Open,
                     ScanBoundry::Exclusive(int_to_key(20_000)),
@@ -1316,7 +1344,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(19999))),
                 ScanDirection::Ascending,
                 &flux,
@@ -1326,7 +1354,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Exclusive(int_to_key(19999))),
                 ScanDirection::Ascending,
                 &flux,
@@ -1338,7 +1366,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Open),
                 ScanDirection::Descending,
                 &flux,
@@ -1348,7 +1376,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(20001))),
                 ScanDirection::Descending,
                 &flux,
@@ -1358,7 +1386,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(20000))),
                 ScanDirection::Descending,
                 &flux,
@@ -1368,7 +1396,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Exclusive(int_to_key(20000))),
                 ScanDirection::Descending,
                 &flux,
@@ -1378,7 +1406,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Inclusive(int_to_key(19999))),
                 ScanDirection::Descending,
                 &flux,
@@ -1388,7 +1416,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Open, ScanBoundry::Exclusive(int_to_key(19999))),
                 ScanDirection::Descending,
                 &flux,
@@ -1398,7 +1426,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Inclusive(int_to_key(4)), ScanBoundry::Open),
                 ScanDirection::Descending,
                 &flux,
@@ -1408,7 +1436,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Exclusive(int_to_key(4)), ScanBoundry::Open),
                 ScanDirection::Descending,
                 &flux,
@@ -1418,7 +1446,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Inclusive(int_to_key(5)), ScanBoundry::Open),
                 ScanDirection::Descending,
                 &flux,
@@ -1428,7 +1456,7 @@ mod tests {
 
         {
             let mut scan = Scan::new(
-                test_ctx.roots.value.buf_next.as_ref(),
+                &root,
                 ScanRange::range(ScanBoundry::Exclusive(int_to_key(5)), ScanBoundry::Open),
                 ScanDirection::Descending,
                 &flux,

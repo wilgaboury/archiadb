@@ -13,14 +13,13 @@ use rand::{Rng, RngCore};
 use crate::{
     bio::{BlockIo, BlockIoDefault, BlockIoRapidHash},
     bnode::BNodeRootHeader,
-    db::{BRootInfo, Db},
+    db::{Db, TxnMutRootLalloc},
     defer::{Defer, DeferGuard},
     file::DbFile,
     flux::Flux,
     galloc::Galloc,
     lalloc::{Arena, LallocCtx, write_fl_and_reset},
     meta::{Meta, MetaHandler},
-    trie::KeyTrieNode,
     uint::PgIdx,
     uring::BlockIoUring,
     util::{
@@ -185,7 +184,7 @@ pub(crate) struct TestLallocCtx<'d, B: BlockIo> {
     pub(crate) meta: MetaHandler,
     pub(crate) bio: B,
     pub(crate) defer_guard: DeferGuard<'d>,
-    pub(crate) roots: KeyTrieNode<BRootInfo>,
+    pub(crate) root: TxnMutRootLalloc,
 }
 
 impl<'d, B: BlockIo> TestLallocCtx<'d, B> {
@@ -195,7 +194,7 @@ impl<'d, B: BlockIo> TestLallocCtx<'d, B> {
             meta: &self.meta,
             bio: &self.bio,
             defer_guard: &mut self.defer_guard,
-            roots: &mut self.roots,
+            root: &mut self.root,
         }
     }
 }
@@ -247,7 +246,7 @@ pub(crate) async fn init_basic_mem_db<'a, B: BlockIo>(
         meta: MetaHandler::from_bio(bio).await?,
         bio: bio.clone(),
         defer_guard: defer.begin(),
-        roots: KeyTrieNode::new(BRootInfo::new(FrontBack::new(2, 3), root_buf.as_ref())),
+        root: TxnMutRootLalloc::new(FrontBack::new(2, 3), root_buf.as_ref()),
     })
 }
 
@@ -351,32 +350,27 @@ pub(crate) fn shuffle<T, R: RngCore>(vec: &mut [T], rng: &mut R) {
 }
 
 // flushing operations are not safely ordered, for testing only
-pub(crate) async fn commit_btree_root<'a, 'd, B: BlockIo>(
+pub(crate) async fn commit_btree_root_w_lalloc<'a, 'd, B: BlockIo>(
+    root: &mut [u8],
     ctx: &mut LallocCtx<'a, 'd, B>,
     flux: &mut Flux<B>,
 ) -> Result<()> {
-    write_fl_and_reset(ctx, flux).await?;
+    write_fl_and_reset(root, ctx, flux).await?;
 
-    let version = from_bytes::<BNodeRootHeader>(ctx.roots.value.buf_cur.as_ref())
+    let version = from_bytes::<BNodeRootHeader>(ctx.root.buf.as_ref())
         .version
         .get()
         + 1;
-    from_bytes_mut::<BNodeRootHeader>(ctx.roots.value.buf_next.as_mut())
-        .version
-        .set(version);
+    from_bytes_mut::<BNodeRootHeader>(root).version.set(version);
 
     let mut buf = flux.bio.buf();
-    buf.as_mut()
-        .copy_from_slice(ctx.roots.value.buf_next.as_ref());
-    flux.write_at(ctx.roots.value.fb.back(), buf);
+    buf.as_mut().copy_from_slice(root);
+    flux.write_at(ctx.root.fb.back(), buf);
     flux.flush().await?;
     flux.bio.sync().await?;
-    ctx.roots.value.fb.flip();
+    ctx.root.fb.flip();
     flux.clear();
-    ctx.roots
-        .value
-        .buf_cur
-        .copy_from_slice(ctx.roots.value.buf_next.as_ref());
+    ctx.root.buf.copy_from_slice(root);
 
     Ok(())
 }
