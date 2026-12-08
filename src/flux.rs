@@ -1,6 +1,6 @@
-use std::{cell::RefCell, collections::HashMap, ptr, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 use crate::{
     bio::BlockIo,
@@ -19,156 +19,185 @@ use crate::{
 ///
 /// These allocations/pages are "in flux" because they are not yet persisted to disk.
 pub(crate) struct Flux<B: BlockIo> {
-    pub(crate) inner: FluxInnerRef<B>,
     pub(crate) bio: B,
+    pub(crate) map: HashMap<PgIdx, *mut FluxMapValue<B>>,
 }
 
-#[derive(Debug)]
-pub(crate) enum FluxMapValue<B: BlockIo> {
-    Flushed,
-    Borrowed,
-    Owned(B::Buf),
+pub(crate) struct FluxMapValue<B: BlockIo> {
+    pub(crate) state: FluxMapValueState,
+    pub(crate) buf: B::Buf,
 }
 
-type FluxInnerRef<U> = Rc<RefCell<FluxInner<U>>>;
+pub(crate) enum FluxMapValueState {
+    None,
+    Shared { count: usize },
+    Owned,
+}
 
-#[derive(Debug)]
-pub(crate) struct FluxInner<B: BlockIo> {
-    pub(crate) map: HashMap<PgIdx, FluxMapValue<B>>,
+pub(crate) enum FluxBuf<B: BlockIo> {
+    Disk(PgIdx, B::Buf),
+    Alloc(FluxBufAlloc<B>),
+}
+
+pub(crate) struct FluxBufAlloc<B: BlockIo> {
+    idx: u64,
+    ptr: *mut FluxMapValue<B>,
+}
+
+impl<B: BlockIo> Drop for FluxBufAlloc<B> {
+    fn drop(&mut self) {
+        let value = unsafe { &mut *self.ptr };
+        match &mut value.state {
+            FluxMapValueState::None => panic!("shared flux page should never be in none state"),
+            FluxMapValueState::Shared { count } => {
+                *count -= 1;
+                if *count == 0 {
+                    let boxed = unsafe { Box::from_raw(self.ptr) };
+                    drop(boxed)
+                }
+            }
+            FluxMapValueState::Owned => panic!("shared flux page should never be in owned state"),
+        }
+    }
+}
+
+pub(crate) struct FluxBufMut<B: BlockIo> {
+    idx: u64,
+    ptr: *mut FluxMapValue<B>,
+}
+
+impl<B: BlockIo> Drop for FluxBufMut<B> {
+    fn drop(&mut self) {
+        let value = unsafe { &mut *self.ptr };
+        match &mut value.state {
+            FluxMapValueState::None => {
+                let boxed = unsafe { Box::from_raw(self.ptr) };
+                drop(boxed)
+            }
+            FluxMapValueState::Shared { .. } => {
+                panic!("mutable flux page should never be in shared state")
+            }
+            FluxMapValueState::Owned => value.state = FluxMapValueState::None,
+        }
+    }
 }
 
 impl<B: BlockIo> Flux<B> {
     pub(crate) fn new(bio: B) -> Self {
         Flux {
-            inner: Rc::new(RefCell::new(FluxInner {
-                map: HashMap::new(),
-            })),
             bio,
+            map: HashMap::new(),
         }
     }
 
-    pub(crate) fn buf(&mut self) -> FluxBuf<B> {
-        FluxBuf::Unalloc(self.bio.buf())
+    pub(crate) async fn buf_mut<F>(&mut self, alloc: F) -> Result<FluxBufMut<B>>
+    where
+        F: AsyncFnOnce() -> Result<PgIdx>,
+    {
+        let buf = self.bio.buf();
+        let ptr = Box::into_raw(Box::new(FluxMapValue {
+            state: FluxMapValueState::Owned,
+            buf,
+        }));
+        let idx = alloc().await?;
+        self.map.insert(idx, ptr);
+        Ok(FluxBufMut { idx, ptr })
     }
 
-    pub(crate) async fn read(&self, pg_idx: u64) -> Result<FluxBuf<B>> {
-        let mut inner = self.inner.borrow_mut();
-        if let Some(val) = inner.map.get_mut(&pg_idx) {
-            match val {
-                FluxMapValue::Flushed => {
-                    *val = FluxMapValue::Borrowed;
-                    Ok(FluxBuf::Alloc(FluxBufAlloc {
-                        idx: pg_idx,
-                        buf: Some(self.bio.read(pg_idx).await?),
-                        inner: self.inner.clone(),
-                    }))
+    pub(crate) async fn read(&self, idx: u64) -> Result<FluxBuf<B>> {
+        match self.map.get(&idx) {
+            None => Ok(FluxBuf::Disk(idx, self.bio.read(idx).await?)),
+            Some(ptr) => {
+                let value = unsafe { &mut **ptr };
+
+                match &mut value.state {
+                    FluxMapValueState::None => {
+                        value.state = FluxMapValueState::Shared { count: 2 };
+                        Ok(FluxBuf::Alloc(FluxBufAlloc { idx, ptr: *ptr }))
+                    }
+                    FluxMapValueState::Shared { count } => {
+                        *count += 1;
+                        Ok(FluxBuf::Alloc(FluxBufAlloc { idx, ptr: *ptr }))
+                    }
+                    FluxMapValueState::Owned => panic!("cannot create immutable ref to owend page"),
                 }
-                FluxMapValue::Borrowed => {
-                    panic!("cannot read already borrowed page")
-                }
-                FluxMapValue::Owned(_) => {
-                    let value = inner.map.insert(pg_idx, FluxMapValue::Borrowed).unwrap();
-                    match value {
-                        FluxMapValue::Owned(buf) => Ok(FluxBuf::Alloc(FluxBufAlloc {
-                            idx: pg_idx,
-                            buf: Some(buf),
-                            inner: self.inner.clone(),
-                        })),
-                        _ => panic!("unexpected value in flux map"),
+            }
+        }
+    }
+
+    pub(crate) async fn read_mut<F>(&mut self, idx: u64, alloc: F) -> Result<FluxBufMut<B>>
+    where
+        F: AsyncFnOnce() -> Result<PgIdx>,
+    {
+        match self.map.get(&idx) {
+            None => {
+                let buf = self.bio.read(idx).await?;
+                let ptr = Box::into_raw(Box::new(FluxMapValue {
+                    state: FluxMapValueState::Owned,
+                    buf,
+                }));
+                let idx = alloc().await?;
+                self.map.insert(idx, ptr);
+                Ok(FluxBufMut { idx, ptr })
+            }
+            Some(ptr) => {
+                let value = unsafe { &mut **ptr };
+
+                match &mut value.state {
+                    FluxMapValueState::None => {
+                        value.state = FluxMapValueState::Owned;
+                        Ok(FluxBufMut { idx, ptr: *ptr })
+                    }
+                    FluxMapValueState::Shared { count } => {
+                        if *count == 1 {
+                            value.state = FluxMapValueState::Owned;
+                            Ok(FluxBufMut { idx, ptr: *ptr })
+                        } else {
+                            panic!("cannot create mutable ref to already shared page")
+                        }
+                    }
+                    FluxMapValueState::Owned => {
+                        panic!("cannot create mutable ref to already owned page")
                     }
                 }
             }
-        } else {
-            Ok(FluxBuf::Disk(pg_idx, self.bio.read(pg_idx).await?))
         }
     }
 
-    pub(crate) async fn write<F, Fut>(&mut self, buf: FluxBuf<B>, alloc: F) -> Result<PgIdx>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<PgIdx>>,
-    {
-        let (maybe_idx, buf) = buf.extract();
-        let idx = if let Some(idx) = maybe_idx {
-            idx
-        } else {
-            alloc().await?
-        };
-        self.write_at(idx, buf);
-        Ok(idx)
+    // TODO: implement separate flush and clear commads so that this structure can be flushed when transaction data takes up too much memory
+
+    pub(crate) async fn flush_and_clear(&mut self) -> Result<()> {
+        todo!()
     }
 
-    pub(crate) fn write_at(&mut self, idx: PgIdx, buf: B::Buf) {
-        self.inner
-            .borrow_mut()
-            .map
-            .insert(idx, FluxMapValue::Owned(buf));
-    }
-
-    pub(crate) async fn flush(&mut self) -> Result<()> {
-        let map = &mut self.inner.borrow_mut().map;
-        let mut futs = Vec::with_capacity(map.len());
-        for (pg_idx, buf) in map.iter_mut() {
-            if let FluxMapValue::Owned(buf) = std::mem::replace(buf, FluxMapValue::Flushed) {
-                futs.push(self.bio.write(*pg_idx, buf));
+    pub(crate) fn free<'a, 'd>(&mut self, pg_idx: PgIdx, ctx: &mut LallocCtx<'a, 'd, B>) {
+        match self.map.remove(&pg_idx) {
+            None => {
+                ctx.root
+                    .lalloc
+                    .free_on_disk_pg(&mut ctx.defer_guard, pg_idx);
             }
-        }
-        for fut in futs {
-            fut.await?;
-        }
-        Ok(())
-    }
+            Some(ptr) => {
+                ctx.root.lalloc.free_in_mem_page(pg_idx);
 
-    /// intended to be called on transaction commit
-    pub(crate) fn clear(&mut self) {
-        self.inner.borrow_mut().map.clear();
-    }
+                let value = unsafe { &mut *ptr };
 
-    pub(crate) fn remove(&mut self, idx: PgIdx) {
-        self.inner.borrow_mut().map.remove(&idx);
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum FluxBuf<B: BlockIo> {
-    Unalloc(B::Buf),
-    Disk(PgIdx, B::Buf),
-    Alloc(FluxBufAlloc<B>),
-}
-
-#[derive(Debug)]
-pub(crate) struct FluxBufAlloc<B: BlockIo> {
-    idx: u64,
-    buf: Option<B::Buf>,
-    inner: FluxInnerRef<B>,
-}
-
-impl<B: BlockIo> FluxBuf<B> {
-    pub(crate) fn free<'a, 'd>(self, flux: &mut Flux<B>, ctx: &mut LallocCtx<'a, 'd, B>) {
-        match self {
-            FluxBuf::Unalloc(_buf) => {
-                // no-op
-            }
-            FluxBuf::Disk(pg_idx, _buf) => {
-                free_on_disk_pg(&mut ctx.root.lalloc, ctx.defer_guard, pg_idx);
-            }
-            FluxBuf::Alloc(alloc) => {
-                let idx = alloc.idx;
-                flux.inner.borrow_mut().map.remove(&idx);
-                ctx.root.lalloc.free_in_mem_page(idx);
-            }
-        }
-    }
-    pub(crate) fn free_disk<'a, 'd>(self, ctx: &mut LallocCtx<'a, 'd, B>) {
-        match self {
-            FluxBuf::Unalloc(_buf) => {
-                // no-op
-            }
-            FluxBuf::Disk(pg_idx, _buf) => {
-                free_on_disk_pg(&mut ctx.root.lalloc, ctx.defer_guard, pg_idx);
-            }
-            FluxBuf::Alloc(_data) => {
-                // no-op
+                match &mut value.state {
+                    FluxMapValueState::None => {
+                        let boxed = unsafe { Box::from_raw(ptr) };
+                        drop(boxed)
+                    }
+                    FluxMapValueState::Shared { count } => {
+                        *count -= 1;
+                        if *count == 0 {
+                            let boxed = unsafe { Box::from_raw(ptr) };
+                            drop(boxed)
+                        }
+                    }
+                    FluxMapValueState::Owned => {
+                        value.state = FluxMapValueState::None;
+                    }
+                }
             }
         }
     }
@@ -177,47 +206,26 @@ impl<B: BlockIo> FluxBuf<B> {
 impl<B: BlockIo> AsRef<[u8]> for FluxBuf<B> {
     fn as_ref(&self) -> &[u8] {
         match self {
-            FluxBuf::Unalloc(buf) => buf.as_ref(),
             FluxBuf::Disk(_pg_idx, buf) => buf.as_ref(),
-            FluxBuf::Alloc(data) => data.buf.as_ref().unwrap().as_ref(),
-        }
-    }
-}
-
-impl<B: BlockIo> AsMut<[u8]> for FluxBuf<B> {
-    fn as_mut(&mut self) -> &mut [u8] {
-        match self {
-            FluxBuf::Unalloc(buf) => buf.as_mut(),
-            FluxBuf::Disk(_pg_idx, buf) => buf.as_mut(),
-            FluxBuf::Alloc(data) => data.buf.as_mut().unwrap().as_mut(),
-        }
-    }
-}
-
-impl<B: BlockIo> FluxBuf<B> {
-    fn extract(self) -> (Option<PgIdx>, B::Buf) {
-        match self {
-            FluxBuf::Unalloc(buf) => (None, buf),
-            FluxBuf::Disk(_pg_idx, buf) => (None, buf),
-            FluxBuf::Alloc(data) => {
-                let idx = data.idx;
-                let buf = unsafe { ptr::read(&data.buf) };
-                std::mem::forget(data);
-                (Some(idx), buf.unwrap())
+            FluxBuf::Alloc(alloc) => {
+                let value = unsafe { &mut *alloc.ptr };
+                value.buf.as_mut()
             }
         }
     }
 }
 
-impl<B: BlockIo> Drop for FluxBufAlloc<B> {
-    fn drop(&mut self) {
-        let map = &mut self.inner.borrow_mut().map;
-        if map.get(&self.idx).is_some() {
-            map.insert(
-                self.idx,
-                FluxMapValue::Owned(std::mem::take(&mut self.buf).unwrap()),
-            );
-        }
+impl<B: BlockIo> AsRef<[u8]> for FluxBufMut<B> {
+    fn as_ref(&self) -> &[u8] {
+        let value = unsafe { &mut *self.ptr };
+        value.buf.as_mut()
+    }
+}
+
+impl<B: BlockIo> AsMut<[u8]> for FluxBufMut<B> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        let value = unsafe { &mut *self.ptr };
+        value.buf.as_mut()
     }
 }
 
@@ -253,31 +261,30 @@ mod tests {
         let buf = flux.read(1).await?;
         assert!(buf.as_ref().iter().all(|b| *b == 0x02));
 
-        let mut buf = flux.buf();
+        let mut buf = flux.buf_mut(|| async { Ok(0) }).await?;
         buf.as_mut().fill(0x03);
-        flux.write(buf, || async { Ok(0) }).await?;
 
         let buf = bio.read(0).await?;
         assert!(buf.iter().all(|b| *b == 0x01));
 
-        let mut buf = flux.read(0).await?;
+        let mut buf = flux
+            .read_mut(0, async || panic!("already allocated"))
+            .await?;
         assert!(buf.as_ref().iter().all(|b| *b == 0x03));
-
         buf.as_mut().fill(0x04);
-        flux.write(buf, || async { panic!("already allocated") })
-            .await?;
 
-        flux.flush().await?;
+        // TODO: implement and test flush_and_clear
+        // flux.flush().await?;
 
-        let buf = bio.read(0).await?;
-        assert!(buf.iter().all(|b| *b == 0x04));
+        // let buf = bio.read(0).await?;
+        // assert!(buf.iter().all(|b| *b == 0x04));
 
-        let mut buf = flux.read(0).await?;
-        assert!(buf.as_ref().iter().all(|b| *b == 0x04));
+        // let mut buf = flux.read(0).await?;
+        // assert!(buf.as_ref().iter().all(|b| *b == 0x04));
 
-        buf.as_mut().fill(0x05);
-        flux.write(buf, || async { panic!("already allocated") })
-            .await?;
+        // buf.as_mut().fill(0x05);
+        // flux.write(buf, || async { panic!("already allocated") })
+        //     .await?;
 
         Ok(())
     }
