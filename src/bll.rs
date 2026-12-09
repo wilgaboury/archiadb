@@ -19,13 +19,12 @@ pub(crate) async fn create<'a, 'b, B: BlockIo>(
         - in_pg_size_of::<ChecksumDisk>()) as usize;
     let mut prev_pg_idx: PgIdx = 0;
     for chunk in value.chunks(chunk_size).rev() {
-        let mut buf = flux.buf();
+        let mut buf = flux.buf_mut(lalloc(ctx).await?);
         let mbuf = buf.as_mut();
         let len = chunk.len();
         mbuf[..len].copy_from_slice(chunk);
         from_bytes_mut::<PgIdxDisk>(&mut mbuf[chunk_size..]).set(prev_pg_idx);
-        let pg_idx = flux.write(buf, || lalloc(ctx)).await?;
-        prev_pg_idx = pg_idx;
+        prev_pg_idx = buf.idx();
     }
     Ok(prev_pg_idx)
 }

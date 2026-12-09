@@ -445,7 +445,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
 
         // TODO: update intermediary roots in btrees (make sure they are in flux)
 
-        self.flux.flush().await?;
+        self.flux.flush_and_clear().await?;
         self.db.bio.sync().await?;
 
         let mut wlock_keys =

@@ -363,13 +363,13 @@ pub(crate) async fn commit_btree_root_w_lalloc<'a, 'd, B: BlockIo>(
         + 1;
     from_bytes_mut::<BNodeRootHeader>(root).version.set(version);
 
-    let mut buf = flux.bio.buf();
-    buf.as_mut().copy_from_slice(root);
-    flux.write_at(ctx.root.fb.back(), buf);
-    flux.flush().await?;
+    {
+        let mut buf = flux.buf_mut(ctx.root.fb.back());
+        buf.as_mut().copy_from_slice(root);
+    }
+    flux.flush_and_clear().await?;
     flux.bio.sync().await?;
     ctx.root.fb.flip();
-    flux.clear();
     ctx.root.buf.copy_from_slice(root);
 
     Ok(())

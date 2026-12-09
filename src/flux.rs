@@ -1,12 +1,8 @@
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::collections::HashMap;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 
-use crate::{
-    bio::BlockIo,
-    lalloc::{LallocCtx, free_on_disk_pg},
-    uint::PgIdx,
-};
+use crate::{bio::BlockIo, lalloc::LallocCtx, uint::PgIdx};
 
 /// Answers this question: was a given page allocated during the current transaction?
 ///
@@ -66,6 +62,12 @@ pub(crate) struct FluxBufMut<B: BlockIo> {
     ptr: *mut FluxMapValue<B>,
 }
 
+impl<B: BlockIo> FluxBufMut<B> {
+    pub(crate) fn idx(&self) -> PgIdx {
+        self.idx
+    }
+}
+
 impl<B: BlockIo> Drop for FluxBufMut<B> {
     fn drop(&mut self) {
         let value = unsafe { &mut *self.ptr };
@@ -90,18 +92,14 @@ impl<B: BlockIo> Flux<B> {
         }
     }
 
-    pub(crate) async fn buf_mut<F>(&mut self, alloc: F) -> Result<FluxBufMut<B>>
-    where
-        F: AsyncFnOnce() -> Result<PgIdx>,
-    {
+    pub(crate) fn buf_mut(&mut self, idx: PgIdx) -> FluxBufMut<B> {
         let buf = self.bio.buf();
         let ptr = Box::into_raw(Box::new(FluxMapValue {
             state: FluxMapValueState::Owned,
             buf,
         }));
-        let idx = alloc().await?;
         self.map.insert(idx, ptr);
-        Ok(FluxBufMut { idx, ptr })
+        FluxBufMut { idx, ptr }
     }
 
     pub(crate) async fn read(&self, idx: u64) -> Result<FluxBuf<B>> {
@@ -167,38 +165,63 @@ impl<B: BlockIo> Flux<B> {
     // TODO: implement separate flush and clear commads so that this structure can be flushed when transaction data takes up too much memory
 
     pub(crate) async fn flush_and_clear(&mut self) -> Result<()> {
-        todo!()
+        let mut futs = Vec::with_capacity(self.map.len());
+        for (k, v) in self.map.drain() {
+            if let Some(buf) = Self::dealloc(v) {
+                futs.push(self.bio.write(k, buf));
+            } else {
+                // NOTE: in future this could be replaced with buffer copy
+                panic!("could not take buffer for deallocation")
+            }
+        }
+
+        for fut in futs {
+            fut.await?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn remove(&mut self, pg_idx: PgIdx) -> bool {
+        if let Some(ptr) = self.map.remove(&pg_idx) {
+            Self::dealloc(ptr);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn dealloc(ptr: *mut FluxMapValue<B>) -> Option<B::Buf> {
+        let value = unsafe { &mut *ptr };
+
+        match &mut value.state {
+            FluxMapValueState::None => {
+                let boxed = unsafe { Box::from_raw(ptr) };
+                Some(boxed.buf)
+            }
+            FluxMapValueState::Shared { count } => {
+                *count -= 1;
+                if *count == 0 {
+                    let boxed = unsafe { Box::from_raw(ptr) };
+                    Some(boxed.buf)
+                } else {
+                    None
+                }
+            }
+            FluxMapValueState::Owned => {
+                value.state = FluxMapValueState::None;
+                None
+            }
+        }
     }
 
     pub(crate) fn free<'a, 'd>(&mut self, pg_idx: PgIdx, ctx: &mut LallocCtx<'a, 'd, B>) {
-        match self.map.remove(&pg_idx) {
-            None => {
-                ctx.root
-                    .lalloc
-                    .free_on_disk_pg(&mut ctx.defer_guard, pg_idx);
-            }
-            Some(ptr) => {
-                ctx.root.lalloc.free_in_mem_page(pg_idx);
-
-                let value = unsafe { &mut *ptr };
-
-                match &mut value.state {
-                    FluxMapValueState::None => {
-                        let boxed = unsafe { Box::from_raw(ptr) };
-                        drop(boxed)
-                    }
-                    FluxMapValueState::Shared { count } => {
-                        *count -= 1;
-                        if *count == 0 {
-                            let boxed = unsafe { Box::from_raw(ptr) };
-                            drop(boxed)
-                        }
-                    }
-                    FluxMapValueState::Owned => {
-                        value.state = FluxMapValueState::None;
-                    }
-                }
-            }
+        if self.remove(pg_idx) {
+            ctx.root.lalloc.free_in_mem_page(pg_idx);
+        } else {
+            ctx.root
+                .lalloc
+                .free_on_disk_pg(&mut ctx.defer_guard, pg_idx);
         }
     }
 }
@@ -255,36 +278,36 @@ mod tests {
 
         let mut flux = Flux::new(bio.clone());
 
-        let buf = flux.read(0).await?;
-        assert!(buf.as_ref().iter().all(|b| *b == 0x01));
+        {
+            let buf = flux.read(0).await?;
+            assert!(buf.as_ref().iter().all(|b| *b == 0x01));
+        }
 
-        let buf = flux.read(1).await?;
-        assert!(buf.as_ref().iter().all(|b| *b == 0x02));
+        {
+            let buf = flux.read(1).await?;
+            assert!(buf.as_ref().iter().all(|b| *b == 0x02));
+        }
 
-        let mut buf = flux.buf_mut(|| async { Ok(0) }).await?;
-        buf.as_mut().fill(0x03);
+        {
+            let mut buf = flux.buf_mut(0);
+            buf.as_mut().fill(0x03);
+        }
 
         let buf = bio.read(0).await?;
         assert!(buf.iter().all(|b| *b == 0x01));
 
-        let mut buf = flux
-            .read_mut(0, async || panic!("already allocated"))
-            .await?;
-        assert!(buf.as_ref().iter().all(|b| *b == 0x03));
-        buf.as_mut().fill(0x04);
+        {
+            let mut buf = flux
+                .read_mut(0, async || panic!("already allocated"))
+                .await?;
+            assert!(buf.as_ref().iter().all(|b| *b == 0x03));
+            buf.as_mut().fill(0x04);
+        }
 
-        // TODO: implement and test flush_and_clear
-        // flux.flush().await?;
+        flux.flush_and_clear().await?;
 
-        // let buf = bio.read(0).await?;
-        // assert!(buf.iter().all(|b| *b == 0x04));
-
-        // let mut buf = flux.read(0).await?;
-        // assert!(buf.as_ref().iter().all(|b| *b == 0x04));
-
-        // buf.as_mut().fill(0x05);
-        // flux.write(buf, || async { panic!("already allocated") })
-        //     .await?;
+        let buf = bio.read(0).await?;
+        assert!(buf.iter().all(|b| *b == 0x04));
 
         Ok(())
     }

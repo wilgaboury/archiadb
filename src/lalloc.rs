@@ -172,7 +172,7 @@ pub(crate) async fn write_fl<'a, 'd, B: BlockIo>(
     let mut next = ctx.root.lalloc.clean.unwrap_or(0);
     while !ctx.root.lalloc.deferred.is_empty() || !ctx.root.lalloc.free.is_empty() {
         let n_pg_idx = lalloc_from_dirty_or_arena(ctx).await?;
-        let mut buf = ctx.bio.buf();
+        let mut buf = flux.buf_mut(n_pg_idx);
         from_bytes_mut::<FreeListHeader>(buf.as_mut())
             .next
             .set(next);
@@ -189,8 +189,6 @@ pub(crate) async fn write_fl<'a, 'd, B: BlockIo>(
         if i < idxs_per {
             term_fl(buf.as_mut(), i);
         }
-
-        flux.write_at(n_pg_idx, buf);
         next = n_pg_idx;
     }
 
@@ -513,7 +511,7 @@ mod tests {
 
         let free = write_fl(&mut ctx, flux).await?;
         assert_eq!(Some(6), free);
-        flux.flush().await?;
+        flux.flush_and_clear().await?;
         bio.sync().await?;
 
         let fl_buf = bio.read(free.unwrap()).await?;

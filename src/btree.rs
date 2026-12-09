@@ -10,7 +10,7 @@ use crate::{
     },
     btree::{ScanBoundry::Open, ScanState::End},
     db::TxnRoot,
-    flux::{Flux, FluxBuf},
+    flux::{Flux, FluxBuf, FluxBufMut},
     key::KeyBuf,
     lalloc::{LallocCtx, lalloc},
     trie::KeyTrieNodeChildren,
@@ -19,41 +19,15 @@ use crate::{
     visit::{PageVisitData, visit_pages_btree_root},
 };
 
+// TODO: remove
 enum UpsertSplitResult<B: BlockIo> {
     Single(FluxBuf<B>),
     Split(u64, Box<[u8]>, u64),
 }
 
-enum UpsertSplitResult2 {
-    Single,
-    SplitMut(Box<[u8]>, PgIdx),
-    SplitCopy(PgIdx, Box<[u8]>, PgIdx),
-}
-
 enum PrevUpsertSplitResult {
     Single(PgIdx),
     Split(PgIdx, Box<[u8]>, PgIdx),
-}
-
-impl UpsertSplitResult2 {
-    pub async fn write<'a, 'b, B: BlockIo>(
-        self,
-        buf: FluxBuf<B>,
-        flux: &mut Flux<B>,
-        ctx: &mut LallocCtx<'a, 'b, B>,
-    ) -> Result<PrevUpsertSplitResult> {
-        Ok(match self {
-            UpsertSplitResult2::Single => {
-                PrevUpsertSplitResult::Single(flux.write(buf, || lalloc(ctx)).await?)
-            }
-            UpsertSplitResult2::SplitMut(split, right) => {
-                PrevUpsertSplitResult::Split(flux.write(buf, || lalloc(ctx)).await?, split, right)
-            }
-            UpsertSplitResult2::SplitCopy(left, split, right) => {
-                PrevUpsertSplitResult::Split(left, split, right)
-            }
-        })
-    }
 }
 
 #[derive(Debug)]
@@ -202,7 +176,10 @@ impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
             return Ok(None);
         } else if let ScanState::Start = self.state {
             if let Some((kind, key)) = self.range.start(self.direction.clone()).key() {
-                let (root_search, path) = get_path(key.as_ref(), self.root, self.flux).await?;
+                let (root_search, path) = get_path(key.as_ref(), self.root, async |idx| {
+                    self.flux.read(idx).await
+                })
+                .await?;
                 self.root_idx = root_search.pg_idx();
                 let path_len = path.len();
                 self.stack = path
@@ -408,11 +385,15 @@ async fn get_terminal_path<B: BlockIo>(
     }
 }
 
-async fn get_path<B: BlockIo>(
+async fn get_path<R, B>(
     key: &[u8],
     root: &[u8],
-    flux: &Flux<B>,
-) -> Result<(SearchResult, Vec<(SearchResult, FluxBuf<B>)>)> {
+    mut read: R,
+) -> Result<(SearchResult, Vec<(SearchResult, B)>)>
+where
+    R: AsyncFnMut(PgIdx) -> Result<B>,
+    B: AsRef<[u8]>,
+{
     assert!(root.header().kind == BNodeKind::Root);
 
     let (root_search, mut cur) = {
@@ -422,10 +403,10 @@ async fn get_path<B: BlockIo>(
         } else {
             return Ok((SearchResult::Insert(0), Vec::new()));
         };
-        (search, flux.read(child_pg_idx).await?)
+        (search, read(child_pg_idx).await?)
     };
 
-    let mut ret: Vec<(SearchResult, FluxBuf<B>)> = Vec::new();
+    let mut ret: Vec<(SearchResult, B)> = Vec::new();
 
     loop {
         match cur.as_ref().header().kind {
@@ -441,7 +422,7 @@ async fn get_path<B: BlockIo>(
                 } else {
                     bail!("empty inner node")
                 };
-                let next = flux.read(child_pg_idx).await?;
+                let next = read(child_pg_idx).await?;
                 ret.push((search, std::mem::replace(&mut cur, next)));
             }
         }
@@ -462,7 +443,7 @@ async fn upsert<'a, 'b, B: BlockIo>(
     {
         let header = from_bytes_mut::<BNodeRootHeader>(root);
         if header.node.len() == 0 {
-            let mut buf = flux.buf();
+            let mut buf = flux.buf_mut(lalloc(ctx).await?);
             let header = from_bytes_mut::<BNodeHeader>(buf.as_mut());
             header.init(BNodeKind::Leaf);
 
@@ -489,7 +470,10 @@ async fn upsert<'a, 'b, B: BlockIo>(
         }
     }
 
-    let (root_search, mut path) = get_path(key, root, flux).await?;
+    let (root_search, mut path) = get_path(key, root, async |idx| {
+        flux.read_mut(idx, async || lalloc(ctx).await).await
+    })
+    .await?;
 
     let (leaf_search, leaf_buf) = path.pop().unwrap();
 
@@ -497,10 +481,7 @@ async fn upsert<'a, 'b, B: BlockIo>(
 
     while !path.is_empty() {
         let (search, mut buf) = path.pop().unwrap();
-        split = upsert_inner(split, search, buf.as_mut(), flux, ctx)
-            .await?
-            .write(buf, flux, ctx)
-            .await?
+        split = upsert_inner(split, search, &mut buf, flux, ctx).await?;
     }
 
     upsert_root(split, root_search, root, flux, ctx).await?;
@@ -510,7 +491,7 @@ async fn upsert<'a, 'b, B: BlockIo>(
 
 async fn upsert_leaf<'a, 'b, B: BlockIo>(
     search: SearchResult,
-    mut fbuf: FluxBuf<B>,
+    mut fbuf: FluxBufMut<B>,
     key: &[u8],
     value: LeafValue<'_>,
     txn_roots: &mut KeyTrieNodeChildren<TxnRoot>,
@@ -528,11 +509,10 @@ async fn upsert_leaf<'a, 'b, B: BlockIo>(
             remove_at_leaf(fbuf.as_mut(), idx, txn_roots, flux, ctx).await?;
         }
         insert_at_leaf(fbuf.as_mut(), search.idx(), key, &value);
-        let pg_idx = flux.write(fbuf, || lalloc(ctx)).await?;
-        Ok(PrevUpsertSplitResult::Single(pg_idx))
+        Ok(PrevUpsertSplitResult::Single(fbuf.idx()))
     } else {
         let mut left = fbuf;
-        let mut right = flux.buf();
+        let mut right = flux.buf_mut(lalloc(ctx).await?);
 
         right.as_mut().header_mut().init(BNodeKind::Leaf);
 
@@ -562,33 +542,30 @@ async fn upsert_leaf<'a, 'b, B: BlockIo>(
 
         let key = get_key_leaf(right.as_ref(), 0).to_vec().into_boxed_slice();
 
-        let left_idx = flux.write(left, || lalloc(ctx)).await?;
-        let right_idx = flux.write(right, || lalloc(ctx)).await?;
-
-        Ok(PrevUpsertSplitResult::Split(left_idx, key, right_idx))
+        Ok(PrevUpsertSplitResult::Split(left.idx(), key, right.idx()))
     }
 }
 
 async fn upsert_inner<'a, 'b, B: BlockIo>(
     split: PrevUpsertSplitResult,
     search: SearchResult,
-    buf: &mut [u8],
+    buf: &mut FluxBufMut<B>,
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
-) -> Result<UpsertSplitResult2> {
+) -> Result<PrevUpsertSplitResult> {
     let search_idx = search.pg_idx();
 
     match split {
         PrevUpsertSplitResult::Single(pg_idx) => {
-            write_page_ptr(buf, search_idx, pg_idx);
-            Ok(UpsertSplitResult2::Single)
+            write_page_ptr(buf.as_mut(), search_idx, pg_idx);
+            Ok(PrevUpsertSplitResult::Single(buf.idx()))
         }
         PrevUpsertSplitResult::Split(left, split, right) => {
-            let can_insert = remaining_bytes(buf)
+            let can_insert = remaining_bytes(buf.as_ref())
                 > in_pg_size_of::<PgIdxDisk>() + in_pg_len(&split) + in_pg_size_of::<SlotDisk>();
             if can_insert {
-                insert_at_inner(buf, search_idx, left, &split, right);
-                Ok(UpsertSplitResult2::Single)
+                insert_at_inner(buf.as_mut(), search_idx, left, &split, right);
+                Ok(PrevUpsertSplitResult::Single(buf.idx()))
             } else {
                 upsert_split_inner(buf, search_idx, left, split, right, flux, ctx).await
             }
@@ -615,14 +592,12 @@ async fn upsert_root<'a, 'b, B: BlockIo>(
             if can_insert {
                 insert_at_inner(root, search_idx, left, &split, right);
             } else {
-                let mut target = flux.buf();
+                let mut target = flux.buf_mut(lalloc(ctx).await?);
                 target.as_mut().copy_from_slice(root);
                 root_to_inner(target.as_mut());
 
                 let ret =
-                    upsert_split_inner(target.as_mut(), search_idx, left, split, right, flux, ctx)
-                        .await?
-                        .write(target, flux, ctx)
+                    upsert_split_inner(&mut target, search_idx, left, split, right, flux, ctx)
                         .await?;
 
                 match ret {
@@ -643,15 +618,15 @@ async fn upsert_root<'a, 'b, B: BlockIo>(
 }
 
 async fn upsert_split_inner<'a, 'b, B: BlockIo>(
-    left: &mut [u8],
+    left: &mut FluxBufMut<B>,
     search_idx: InPgIdx,
     left_idx: u64,
     split: Box<[u8]>,
     right_idx: u64,
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
-) -> Result<UpsertSplitResult2> {
-    let mut right = flux.buf();
+) -> Result<PrevUpsertSplitResult> {
+    let mut right = flux.buf_mut(lalloc(ctx).await?);
 
     right.as_mut().header_mut().init(BNodeKind::Inner);
 
@@ -677,7 +652,7 @@ async fn upsert_split_inner<'a, 'b, B: BlockIo>(
     {
         let left_len = mid_key_idx + 1;
         if search_idx < left_len {
-            insert_at_inner(left, search_idx, left_idx, &split, right_idx);
+            insert_at_inner(left.as_mut(), search_idx, left_idx, &split, right_idx);
         } else {
             insert_at_inner(
                 right.as_mut(),
@@ -689,9 +664,7 @@ async fn upsert_split_inner<'a, 'b, B: BlockIo>(
         };
     }
 
-    let ret_right_idx = flux.write(right, || lalloc(ctx)).await?;
-
-    Ok(UpsertSplitResult2::SplitMut(key, ret_right_idx))
+    Ok(PrevUpsertSplitResult::Split(left.idx(), key, right.idx()))
 }
 
 async fn remove_at_leaf<'a, 'b, B: BlockIo>(
@@ -735,7 +708,7 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
             let next_idx = buf.as_ref().len() - size_of::<PgIdxDisk>() - size_of::<ChecksumDisk>();
             pg_idx = from_bytes::<PgIdxDisk>(&buf.as_ref()[next_idx..]).get();
 
-            buf.free(flux, ctx);
+            flux.free(pg_idx, ctx);
 
             if len < ctx.meta.page_size() {
                 break;
@@ -756,17 +729,20 @@ async fn delete<'a, 'b, B: BlockIo>(
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
 ) -> Result<()> {
-    let (root_search, mut path) = get_path(key, root, flux).await?;
+    let (root_search, mut path) = get_path(key, root, async |idx| {
+        flux.read_mut(idx, async || lalloc(ctx).await).await
+    })
+    .await?;
 
     let (leaf_search, mut leaf_buf) = path.pop().unwrap();
 
     remove_at_leaf(leaf_buf.as_mut(), leaf_search.idx(), txn_roots, flux, ctx).await?;
 
     let mut maybe_pg = if leaf_buf.as_ref().header().len() == 0 {
-        leaf_buf.free(flux, ctx);
+        flux.free(leaf_buf.idx(), ctx);
         None
     } else {
-        Some(flux.write(leaf_buf, || lalloc(ctx)).await?)
+        Some(leaf_buf.idx())
     };
 
     while !path.is_empty() {
@@ -782,10 +758,10 @@ async fn delete<'a, 'b, B: BlockIo>(
         } else {
             remove_at_inner(buf.as_mut(), search.pg_idx());
             maybe_pg = if buf.as_ref().header().len() == 0 {
-                buf.free(flux, ctx);
+                flux.free(buf.idx(), ctx);
                 None
             } else {
-                Some(flux.write(buf, || lalloc(ctx)).await?)
+                Some(buf.idx())
             };
         }
     }
