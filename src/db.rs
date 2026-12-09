@@ -177,7 +177,7 @@ impl<'a, B: BlockIo> TxnBuilder<'a, B> {
 pub(crate) enum TxnRoot {
     Cache(TxnCacheRoot),
     Mut(TxnMutRoot),
-    New(TxnNewRoot),
+    // New(TxnNewRoot), // NOTE: not sure if I feel like going down this route
 }
 
 pub(crate) struct TxnCacheRoot {

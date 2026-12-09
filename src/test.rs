@@ -325,8 +325,9 @@ pub(crate) async fn analyze_reachability_btree_root<B: BlockIo>(
     visit_pages_btree_root(
         root_idx_1,
         root_idx_2,
-        &mut |idx| bio.read(idx),
-        &mut |data| match data {
+        &mut (),
+        &mut async |idx, _| bio.read(idx).await,
+        &mut |data, _| match data {
             PageVisitData::Full { idx, .. } => {
                 reach.used.insert(idx);
             }

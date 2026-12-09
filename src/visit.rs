@@ -40,90 +40,110 @@ impl<'a> PageVisitData<'a> {
     }
 }
 
-pub(crate) async fn visit_pages_db<R, B, C>(read: &mut R, callback: &mut C) -> Result<()>
-where
-    R: AsyncFnMut(PgIdx) -> Result<B>,
-    B: AsRef<[u8]>,
-    C: FnMut(PageVisitData),
-{
-    let m1 = read(0).await?;
-    let m2 = read(1).await?;
-    let (mc_idx, meta_buf, _, _) = order_front_back(0, &m1, 1, &m2, meta_header_version)?;
-    callback(PageVisitData::Full {
-        kind: PageVisitKind::Meta {
-            is_canonical: mc_idx == 0,
-        },
-        idx: 0,
-        buf: m1.as_ref(),
-    });
-    callback(PageVisitData::Full {
-        kind: PageVisitKind::Meta {
-            is_canonical: mc_idx == 1,
-        },
-        idx: 1,
-        buf: m2.as_ref(),
-    });
-
-    let meta = from_bytes::<Meta>(meta_buf.as_ref());
-    visit_pages_btree_root(meta.root1(), meta.root2(), read, callback).await?;
-
-    Ok(())
-}
-
-pub(crate) async fn visit_pages_btree_root<R, B, C>(
-    root_idx_1: PgIdx,
-    root_idx_2: PgIdx,
+pub(crate) async fn visit_pages_db<R, B, C, T>(
+    user_data: &mut T,
     read: &mut R,
     callback: &mut C,
 ) -> Result<()>
 where
-    R: AsyncFnMut(PgIdx) -> Result<B>,
+    R: AsyncFnMut(PgIdx, &mut T) -> Result<B>,
     B: AsRef<[u8]>,
-    C: FnMut(PageVisitData),
+    C: FnMut(PageVisitData, &mut T),
 {
-    let r1 = read(root_idx_1).await?;
-    let r2 = read(root_idx_2).await?;
+    let m1 = read(0, user_data).await?;
+    let m2 = read(1, user_data).await?;
+    let (mc_idx, meta_buf, _, _) = order_front_back(0, &m1, 1, &m2, meta_header_version)?;
+    callback(
+        PageVisitData::Full {
+            kind: PageVisitKind::Meta {
+                is_canonical: mc_idx == 0,
+            },
+            idx: 0,
+            buf: m1.as_ref(),
+        },
+        user_data,
+    );
+    callback(
+        PageVisitData::Full {
+            kind: PageVisitKind::Meta {
+                is_canonical: mc_idx == 1,
+            },
+            idx: 1,
+            buf: m2.as_ref(),
+        },
+        user_data,
+    );
+
+    let meta = from_bytes::<Meta>(meta_buf.as_ref());
+    visit_pages_btree_root(meta.root1(), meta.root2(), user_data, read, callback).await?;
+
+    Ok(())
+}
+
+pub(crate) async fn visit_pages_btree_root<R, B, C, T>(
+    root_idx_1: PgIdx,
+    root_idx_2: PgIdx,
+    user_data: &mut T,
+    read: &mut R,
+    callback: &mut C,
+) -> Result<()>
+where
+    R: AsyncFnMut(PgIdx, &mut T) -> Result<B>,
+    B: AsRef<[u8]>,
+    C: FnMut(PageVisitData, &mut T),
+{
+    let r1 = read(root_idx_1, user_data).await?;
+    let r2 = read(root_idx_2, user_data).await?;
     let (root_idx, root_buf, _, _) =
         order_front_back(root_idx_1, &r1, root_idx_2, &r2, btree_header_version)?;
 
-    callback(PageVisitData::Full {
-        kind: PageVisitKind::BTreeRoot {
-            is_canonical: root_idx == root_idx_1,
+    callback(
+        PageVisitData::Full {
+            kind: PageVisitKind::BTreeRoot {
+                is_canonical: root_idx == root_idx_1,
+            },
+            idx: root_idx_1,
+            buf: r1.as_ref(),
         },
-        idx: root_idx_1,
-        buf: r1.as_ref(),
-    });
-    callback(PageVisitData::Full {
-        kind: PageVisitKind::BTreeRoot {
-            is_canonical: root_idx == root_idx_2,
+        user_data,
+    );
+    callback(
+        PageVisitData::Full {
+            kind: PageVisitKind::BTreeRoot {
+                is_canonical: root_idx == root_idx_2,
+            },
+            idx: root_idx_2,
+            buf: r2.as_ref(),
         },
-        idx: root_idx_2,
-        buf: r2.as_ref(),
-    });
+        user_data,
+    );
     let root = from_bytes::<BNodeRootHeader>(root_buf.as_ref());
 
     if root.arena.is_valid() {
         let start = root.arena.start.get() + root.arena.next.get();
         let end = root.arena.start.get() + root.arena.len.get();
         for i in start..end {
-            callback(PageVisitData::Free(i))
+            callback(PageVisitData::Free(i), user_data)
         }
     }
 
     let mut next = root.free.get();
     let idxs_per = idxs_per_fl_page(root_buf.as_ref().len() as PgIdx);
     while next != 0 {
-        let fl_buf = read(next).await?;
-        callback(PageVisitData::Full {
-            kind: PageVisitKind::FreeList,
-            idx: next,
-            buf: fl_buf.as_ref(),
-        });
+        let fl_buf = read(next, user_data).await?;
+        callback(
+            PageVisitData::Full {
+                kind: PageVisitKind::FreeList,
+                idx: next,
+                buf: fl_buf.as_ref(),
+            },
+            user_data,
+        );
 
         for i in 0..idxs_per {
             let fl_idx = read_fl_idx(fl_buf.as_ref(), i);
             if fl_idx != 0 {
-                callback(PageVisitData::Free(fl_idx));
+                callback(PageVisitData::Free(fl_idx), user_data);
             } else {
                 break;
             }
@@ -134,34 +154,38 @@ where
 
     for i in 0..root.node.len.get() {
         let pg_idx = get_page_ptr(root_buf.as_ref(), i);
-        visit_pages_btree_node(pg_idx, read, callback).await?;
+        visit_pages_btree_node(pg_idx, user_data, read, callback).await?;
     }
 
     Ok(())
 }
 
-pub(crate) async fn visit_pages_btree_node<R, B, C>(
+pub(crate) async fn visit_pages_btree_node<R, B, C, T>(
     pg_idx: PgIdx,
+    user_data: &mut T,
     read: &mut R,
     callback: &mut C,
 ) -> Result<()>
 where
-    R: AsyncFnMut(PgIdx) -> Result<B>,
+    R: AsyncFnMut(PgIdx, &mut T) -> Result<B>,
     B: AsRef<[u8]>,
-    C: FnMut(PageVisitData),
+    C: FnMut(PageVisitData, &mut T),
 {
-    let buf = read(pg_idx).await?;
+    let buf = read(pg_idx, user_data).await?;
 
     let page_kind = match from_bytes::<BNodeHeader>(buf.as_ref()).kind {
         BNodeKind::Root => panic!("cannot be called on root"),
         BNodeKind::Inner => PageVisitKind::BTreeInner,
         BNodeKind::Leaf => PageVisitKind::BTreeLeaf,
     };
-    callback(PageVisitData::Full {
-        kind: page_kind,
-        idx: pg_idx,
-        buf: buf.as_ref(),
-    });
+    callback(
+        PageVisitData::Full {
+            kind: page_kind,
+            idx: pg_idx,
+            buf: buf.as_ref(),
+        },
+        user_data,
+    );
 
     let header = from_bytes::<BNodeHeader>(buf.as_ref());
 
@@ -170,7 +194,7 @@ where
         BNodeKind::Inner => {
             for i in 0..header.len.get() {
                 let pg_idx = get_page_ptr(buf.as_ref(), i);
-                Box::pin(visit_pages_btree_node(pg_idx, read, callback)).await?;
+                Box::pin(visit_pages_btree_node(pg_idx, user_data, read, callback)).await?;
             }
         }
         BNodeKind::Leaf => {
@@ -178,8 +202,10 @@ where
                 let value = get_value_leaf(buf.as_ref(), i);
                 match value {
                     crate::bnode::LeafValueGetResult::Btree { pg_idx_1, pg_idx_2 } => {
-                        Box::pin(visit_pages_btree_root(pg_idx_1, pg_idx_2, read, callback))
-                            .await?;
+                        Box::pin(visit_pages_btree_root(
+                            pg_idx_1, pg_idx_2, user_data, read, callback,
+                        ))
+                        .await?;
                     }
                     crate::bnode::LeafValueGetResult::ValueEmbedded { .. } => {
                         // no-op
@@ -190,12 +216,15 @@ where
                             - in_pg_size_of::<ChecksumDisk>())
                             as usize;
                         while pg_idx != 0 {
-                            callback(PageVisitData::Full {
-                                kind: PageVisitKind::ValueList,
-                                idx: pg_idx,
-                                buf: buf.as_ref(),
-                            });
-                            let buf = read(pg_idx).await?;
+                            callback(
+                                PageVisitData::Full {
+                                    kind: PageVisitKind::ValueList,
+                                    idx: pg_idx,
+                                    buf: buf.as_ref(),
+                                },
+                                user_data,
+                            );
+                            let buf = read(pg_idx, user_data).await?;
                             pg_idx = from_bytes::<PgIdxDisk>(&buf.as_ref()[chunk_size..]).get();
                         }
                     }

@@ -677,24 +677,41 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
     let value = get_value_leaf(leaf_buf, idx);
     match value {
         LeafValueGetResult::Btree { pg_idx_1, pg_idx_2 } => {
-            // TODO: this needs to be converted to using flux, since entire tree could have been allocated during this transaction
-            visit_pages_btree_root(
-                pg_idx_1,
-                pg_idx_2,
-                &mut |idx| ctx.bio.read(idx),
-                &mut |data| {
-                    flux.remove(data.idx());
+            if flux.is_allocated(pg_idx_1) && flux.is_allocated(pg_idx_2) {
+                // btree exists before txn
+                visit_pages_btree_root(
+                    pg_idx_1,
+                    pg_idx_2,
+                    &mut (),
+                    &mut async |idx, _| ctx.bio.read(idx).await,
+                    &mut |data, _| {
+                        flux.remove(data.idx());
 
-                    match data {
-                        PageVisitData::Full { idx, .. } => ctx.root.lalloc.deferred.push(idx),
-                        PageVisitData::Free(idx) => ctx.root.lalloc.free.push(idx),
-                    }
-                },
-            )
-            .await?;
+                        match data {
+                            PageVisitData::Full { idx, .. } => {
+                                ctx.root.lalloc.free_on_disk_pg(&mut ctx.defer_guard, idx)
+                            }
+                            PageVisitData::Free(idx) => ctx.root.lalloc.free.push(idx),
+                        }
+                    },
+                )
+                .await?;
 
-            let key = get_key_leaf(leaf_buf, idx);
-            txn_roots.remove(key);
+                let key = get_key_leaf(leaf_buf, idx);
+                txn_roots.remove(key);
+            } else {
+                // NOTE: if using cached roots when new, should add new visit function that takes root buf
+                visit_pages_btree_root(
+                    pg_idx_1,
+                    pg_idx_2,
+                    flux,
+                    &mut async |idx, flux| flux.read(idx).await,
+                    &mut |data, flux| {
+                        flux.free(data.idx(), ctx);
+                    },
+                )
+                .await?;
+            }
         }
         LeafValueGetResult::ValueEmbedded { loc: _, len: _ } => {
             // no-op

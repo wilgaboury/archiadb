@@ -92,6 +92,10 @@ impl<B: BlockIo> Flux<B> {
         }
     }
 
+    pub(crate) fn is_allocated(&self, idx: PgIdx) -> bool {
+        self.map.contains_key(&idx)
+    }
+
     pub(crate) fn buf_mut(&mut self, idx: PgIdx) -> FluxBufMut<B> {
         let buf = self.bio.buf();
         let ptr = Box::into_raw(Box::new(FluxMapValue {
