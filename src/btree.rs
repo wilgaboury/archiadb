@@ -433,7 +433,7 @@ async fn upsert<'a, 'b, B: BlockIo>(
     key: &[u8],
     value: LeafValue<'_>,
     root: &mut [u8],
-    txn_roots: &mut KeyTrieNodeChildren<TxnRoot>,
+    txn_roots: &mut KeyTrieNodeChildren<TxnRoot<B>>,
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
 ) -> Result<()> {
@@ -494,7 +494,7 @@ async fn upsert_leaf<'a, 'b, B: BlockIo>(
     mut fbuf: FluxBufMut<B>,
     key: &[u8],
     value: LeafValue<'_>,
-    txn_roots: &mut KeyTrieNodeChildren<TxnRoot>,
+    txn_roots: &mut KeyTrieNodeChildren<TxnRoot<B>>,
     ctx: &mut LallocCtx<'a, 'b, B>,
     flux: &mut Flux<B>,
 ) -> Result<PrevUpsertSplitResult> {
@@ -670,7 +670,7 @@ async fn upsert_split_inner<'a, 'b, B: BlockIo>(
 async fn remove_at_leaf<'a, 'b, B: BlockIo>(
     leaf_buf: &mut [u8],
     idx: InPgIdx,
-    txn_roots: &mut KeyTrieNodeChildren<TxnRoot>,
+    txn_roots: &mut KeyTrieNodeChildren<TxnRoot<B>>,
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
 ) -> Result<()> {
@@ -742,7 +742,7 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
 async fn delete<'a, 'b, B: BlockIo>(
     key: &[u8],
     root: &mut [u8],
-    txn_roots: &mut KeyTrieNodeChildren<TxnRoot>,
+    txn_roots: &mut KeyTrieNodeChildren<TxnRoot<B>>,
     flux: &mut Flux<B>,
     ctx: &mut LallocCtx<'a, 'b, B>,
 ) -> Result<()> {
