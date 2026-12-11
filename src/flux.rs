@@ -127,6 +127,27 @@ impl<B: BlockIo> Flux<B> {
         }
     }
 
+    pub(crate) fn read_mem(&self, idx: u64) -> Option<FluxBuf<B>> {
+        match self.map.get(&idx) {
+            None => None,
+            Some(ptr) => {
+                let value = unsafe { &mut **ptr };
+
+                match &mut value.state {
+                    FluxMapValueState::None => {
+                        value.state = FluxMapValueState::Shared { count: 2 };
+                        Some(FluxBuf::Alloc(FluxBufAlloc { idx, ptr: *ptr }))
+                    }
+                    FluxMapValueState::Shared { count } => {
+                        *count += 1;
+                        Some(FluxBuf::Alloc(FluxBufAlloc { idx, ptr: *ptr }))
+                    }
+                    FluxMapValueState::Owned => panic!("cannot create immutable ref to owend page"),
+                }
+            }
+        }
+    }
+
     pub(crate) async fn read_mut<F>(&mut self, idx: u64, alloc: F) -> Result<FluxBufMut<B>>
     where
         F: AsyncFnOnce() -> Result<PgIdx>,
@@ -154,6 +175,36 @@ impl<B: BlockIo> Flux<B> {
                         if *count == 1 {
                             value.state = FluxMapValueState::Owned;
                             Ok(FluxBufMut { idx, ptr: *ptr })
+                        } else {
+                            panic!("cannot create mutable ref to already shared page")
+                        }
+                    }
+                    FluxMapValueState::Owned => {
+                        panic!("cannot create mutable ref to already owned page")
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn read_mem_mut<F>(&mut self, idx: u64) -> Option<FluxBufMut<B>>
+    where
+        F: AsyncFnOnce() -> Result<PgIdx>,
+    {
+        match self.map.get(&idx) {
+            None => None,
+            Some(ptr) => {
+                let value = unsafe { &mut **ptr };
+
+                match &mut value.state {
+                    FluxMapValueState::None => {
+                        value.state = FluxMapValueState::Owned;
+                        Some(FluxBufMut { idx, ptr: *ptr })
+                    }
+                    FluxMapValueState::Shared { count } => {
+                        if *count == 1 {
+                            value.state = FluxMapValueState::Owned;
+                            Some(FluxBufMut { idx, ptr: *ptr })
                         } else {
                             panic!("cannot create mutable ref to already shared page")
                         }

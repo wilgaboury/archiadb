@@ -138,11 +138,15 @@ pub(crate) async fn read_root_w_retry<B: BlockIo>(
     timeout: Duration,
 ) -> Result<(PgIdx, B::Buf, PgIdx, B::Buf)> {
     let start = Instant::now();
-    while Instant::now().duration_since(start) < timeout {
+    loop {
         let pg1 = db.bio.read_unchecked(pg_idx1).await?;
         let pg2 = db.bio.read_unchecked(pg_idx2).await?;
         if let Ok(ret) = order_front_back(pg_idx1, pg1, pg_idx2, pg2, btree_header_version) {
             return Ok(ret);
+        }
+
+        if Instant::now().duration_since(start) >= timeout {
+            break;
         }
     }
 

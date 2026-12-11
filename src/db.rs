@@ -20,7 +20,7 @@ use crate::{
     lalloc::{Lalloc, LallocCtx},
     lock::{Lock, LockGuard, LockType},
     meta::MetaHandler,
-    trie::KeyTrie,
+    trie::{KeyTrie, KeyTrieNode},
     uint::PgIdx,
     uring::{BlockIoUring, DEFAULT_CQ_SIZE, DEFAULT_SQ_SIZE},
     util::{
@@ -179,7 +179,7 @@ impl<'a, B: BlockIo> TxnBuilder<'a, B> {
 pub(crate) enum TxnRoot<B: BlockIo> {
     Cache(TxnCacheRoot<B>),
     Mut(TxnMutRoot<B>),
-    New(TxnNewRoot<B>), // NOTE: not sure if I feel like going down this route
+    New(TxnNewRoot<B>),
 }
 
 pub(crate) struct TxnCacheRoot<B: BlockIo> {
@@ -308,26 +308,31 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             .validate_read(path.as_ref())
             .context("read validation failed")?;
 
-        let mut path_buf = KeyPathBuf::new();
         let len = path.as_ref().len();
 
         if len == 0 {
             bail!("path is empty")
         }
 
+        let mut key_iter: std::iter::Peekable<crate::key::KeyPathIter<'_>> =
+            path.as_ref().into_iter().peekable();
+        let mut path_buf = KeyPathBuf::new();
         let mut i: usize = 0;
-        let mut key_iter = path.as_ref().into_iter().peekable();
 
         let root_data = match self.roots.root.as_ref() {
             Some(mut mem_root) => {
                 while i < len - 1 {
                     let key = key_iter.next().unwrap();
-                    i += 1;
+
                     if let Some(next) = mem_root.children.get(key) {
                         mem_root = next;
                     } else {
-                        return Ok(None);
+                        break;
                     }
+
+                    key_iter.next();
+                    path_buf.push(key);
+                    i += 1;
                 }
                 Either::This(mem_root)
             }
@@ -337,7 +342,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
                     &path_buf,
                     self.db.meta.root1(),
                     self.db.meta.root2(),
-                    Duration::from_millis(500),
+                    Duration::from_millis(0),
                 )
                 .await?;
                 Either::That(buf)
@@ -350,50 +355,46 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             Either::That(buf) => buf.as_ref(),
         };
 
-        // TODO: use i and len
-        while let Some(key) = key_iter.peek() {
+        while i < len - 1 {
+            let key = key_iter.next().unwrap();
+            path_buf.push(key);
+            i += 1;
+
             let mut ret: Option<BTreeGetResult> = None;
             btree::get(key, root, &self.flux, &mut ret).await?;
 
-            if let Some(ret) = ret {
-                path_buf.push(key);
-                key_iter.next();
-                match ret {
-                    BTreeGetResult::BTree { pg_idx_1, pg_idx_2 } => {
-                        let (_, buf, _, _) = read_root_w_retry(
-                            self.db,
-                            &path_buf,
-                            pg_idx_1,
-                            pg_idx_2,
-                            Duration::from_millis(500),
-                        )
-                        .await?;
-                        root_buf = buf;
-                        root = root_buf.as_ref();
-                    }
-                    BTreeGetResult::ValueEmbedded { value_buf, len } => {
-                        if key_iter.peek().is_none() {
-                            return Ok(Some(value_buf[0..len].to_vec().into_boxed_slice()));
-                        } else {
-                            return Ok(None);
-                        }
-                    }
-                    BTreeGetResult::ValueLinkedList { pg_idx, len } => {
-                        if key_iter.peek().is_none() {
-                            let mut value_buf = vec![0u8; len as usize].into_boxed_slice();
-                            bll::read(&self.flux, pg_idx, &mut value_buf).await?;
-                            return Ok(Some(value_buf));
-                        } else {
-                            return Ok(None);
-                        }
-                    }
+            match ret {
+                Some(BTreeGetResult::BTree { pg_idx_1, pg_idx_2 }) => {
+                    let (_, buf, _, _) = read_root_w_retry(
+                        self.db,
+                        &path_buf,
+                        pg_idx_1,
+                        pg_idx_2,
+                        Duration::from_millis(0),
+                    )
+                    .await?;
+                    root_buf = buf;
+                    root = root_buf.as_ref();
                 }
-            } else {
-                return Ok(None);
+                _ => return Ok(None),
             }
         }
 
-        Ok(None)
+        let key = key_iter.next().unwrap();
+        let mut ret: Option<BTreeGetResult> = None;
+        btree::get(key, root, &self.flux, &mut ret).await?;
+
+        match ret {
+            Some(BTreeGetResult::ValueEmbedded { value_buf, len }) => {
+                Ok(Some(value_buf[0..len].to_vec().into_boxed_slice()))
+            }
+            Some(BTreeGetResult::ValueLinkedList { pg_idx, len }) => {
+                let mut value_buf = vec![0u8; len as usize].into_boxed_slice();
+                bll::read(&self.flux, pg_idx, &mut value_buf).await?;
+                Ok(Some(value_buf))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub async fn write(&mut self, path: &KeyPath, _value: WriteValue<'_>) -> Result<()> {
@@ -401,62 +402,74 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             .validate_write(path)
             .context("write validation failed")?;
 
-        // let mut path_buf = KeyPathBuf::new();
-        // let mut key_iter = path.as_ref().into_iter().peekable();
-        // let mut mem_root = match self.roots.root.as_mut() {
-        //     Some(root) => root,
+        let len = path.as_ref().len();
+
+        if len == 0 {
+            bail!("path is empty")
+        }
+
+        let mut key_iter = path.as_ref().into_iter().peekable();
+        let mut path_buf = KeyPathBuf::new();
+        let mut i: usize = 0;
+
+        // let mut txn_root = match self.roots.root.as_ref() {
+        //     Some(mut mem_root) => {
+        //         while i < len - 1 {
+        //             let key = key_iter.peek().unwrap();
+
+        //             if let Some(next) = mem_root.children.get_mut(key) {
+        //                 mem_root = next;
+        //             } else {
+        //                 break;
+        //             }
+
+        //             key_iter.next();
+        //             path_buf.push(key);
+        //             i += 1;
+        //         }
+        //         &mut mem_root
+        //     }
         //     None => {
-        //         let (root1, buf, root2, _) = read_root_w_retry(
+        //         let (_, buf, _, _) = read_root_w_retry(
         //             self.db,
         //             &path_buf,
         //             self.db.meta.root1(),
         //             self.db.meta.root2(),
-        //             Duration::from_millis(500),
+        //             Duration::from_millis(0),
         //         )
         //         .await?;
-        //         let root_info = TxnMutRoot::new(FrontBack::new(root1, root2), buf.as_ref());
-        //         self.roots.root = Some(KeyTrieNode::new(root_info));
+        //         self.roots.root = Some(KeyTrieNode::new(TxnRoot::Cache(TxnCacheRoot { buf })));
         //         self.roots.root.as_mut().unwrap()
         //     }
         // };
-        // while let Some(key) = key_iter.next() {
+
+        // while i < len - 1 {
+        //     let key = key_iter.next().unwrap();
         //     path_buf.push(key);
+        //     i += 1;
 
-        //     if mem_root.children.contains_key(key) {
-        //         let next = mem_root.children.get_mut(key).unwrap();
-        //         mem_root = next;
-        //     } else {
-        //         let mut ret: Option<BTreeGetResult> = None;
-        //         btree::get(key, &mem_root.value.buf_next.as_ref(), &self.flux, &mut ret).await?;
+        //     let mut ret: Option<BTreeGetResult> = None;
+        //     btree::get(key, root, &self.flux, &mut ret).await?;
 
-        //         if key_iter.peek().is_some() {
-        //             match ret {
-        //                 Some(BTreeGetResult::BTree { pg_idx_1, pg_idx_2 }) => {
-        //                     let (root1, buf, root2, _) = read_root_w_retry(
-        //                         self.db,
-        //                         &path_buf,
-        //                         pg_idx_1,
-        //                         pg_idx_2,
-        //                         Duration::from_millis(500),
-        //                     )
-        //                     .await?;
-        //                     let root_info =
-        //                         TxnMutRoot::new(FrontBack::new(root1, root2), buf.as_ref());
-        //                     mem_root.children.insert(
-        //                         key.to_vec().into_boxed_slice(),
-        //                         KeyTrieNode::new(root_info),
-        //                     );
-        //                     mem_root = mem_root.children.get_mut(key).unwrap();
-        //                     path_buf.push(key);
-        //                     key_iter.next();
-        //                 }
-        //                 _ => bail!("write failed, key path does not exist in btree"),
-        //             }
-        //         } else {
-        //             todo!()
+        //     match ret {
+        //         Some(BTreeGetResult::BTree { pg_idx_1, pg_idx_2 }) => {
+        //             let (_, buf, _, _) = read_root_w_retry(
+        //                 self.db,
+        //                 &path_buf,
+        //                 pg_idx_1,
+        //                 pg_idx_2,
+        //                 Duration::from_millis(0),
+        //             )
+        //             .await?;
+        //             root_buf = buf;
+        //             root = root_buf.as_ref();
         //         }
+        //         _ => return Ok(None),
         //     }
         // }
+
+        // let key = key_iter.next().unwrap();
+        // let mut ret: Option<BTreeGetResult> = None;
 
         bail!("write failed, key path does not exist in btree")
     }
