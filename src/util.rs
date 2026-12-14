@@ -379,7 +379,7 @@ mod tests {
 
     #[named]
     #[tokio::test]
-    async fn root_rety_no_lock() -> Result<()> {
+    async fn root_retry_no_lock() -> Result<()> {
         let tmp = TmpDir::new(function_name!())?;
         let db = tmp.db().await?;
 
@@ -416,13 +416,18 @@ mod tests {
 
     #[named]
     #[tokio::test]
-    async fn root_rety_lock() -> Result<()> {
+    async fn root_retry_lock() -> Result<()> {
         let tmp = TmpDir::new(function_name!())?;
         let db = tmp.db().await?;
+
+        let mut buf: PageBuf = db.inner.bio.read(2).await?;
+        corrupt_checksum(buf.as_mut());
+        db.inner.bio.write_unchecked(2, buf).await?;
 
         let mut buf: PageBuf = db.inner.bio.read(3).await?;
         corrupt_checksum(buf.as_mut());
         db.inner.bio.write_unchecked(3, buf).await?;
+
         db.inner.bio.sync().await?;
 
         let carc = db.inner.write_locks.get(key_path![].to_owned());
@@ -444,6 +449,10 @@ mod tests {
         sleep(Duration::from_millis(500)).await;
 
         assert!(!task.is_finished());
+
+        let buf: PageBuf = db.inner.bio.read_unchecked(2).await?;
+        db.inner.bio.write(2, buf).await?;
+        db.inner.bio.sync().await?;
 
         drop(gaurd);
 

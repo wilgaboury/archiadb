@@ -12,7 +12,7 @@ use crate::{
     btree::{self, BTreeGetResult},
     defer::{Defer, DeferGuard},
     file::DbFile,
-    flux::{Flux, FluxBuf},
+    flux::{Flux, FluxBufMut},
     galloc::{Galloc, galloc_recover},
     karc::Karc,
     key::{KeyPath, KeyPathBuf},
@@ -20,7 +20,7 @@ use crate::{
     lalloc::{Lalloc, LallocCtx},
     lock::{Lock, LockGuard, LockType},
     meta::MetaHandler,
-    trie::{KeyTrie, KeyTrieNode},
+    trie::KeyTrie,
     uint::PgIdx,
     uring::{BlockIoUring, DEFAULT_CQ_SIZE, DEFAULT_SQ_SIZE},
     util::{
@@ -200,7 +200,7 @@ pub(crate) struct TxnMutRootLalloc {
 
 pub(crate) struct TxnNewRoot<B: BlockIo> {
     pub(crate) idxs: (PgIdx, PgIdx),
-    pub(crate) buf: Option<FluxBuf<B>>,
+    pub(crate) buf: FluxBufMut<B>,
 }
 
 impl<B: BlockIo> TxnRoot<B> {
@@ -208,7 +208,7 @@ impl<B: BlockIo> TxnRoot<B> {
         match self {
             TxnRoot::Cache(root) => root.buf.as_ref(),
             TxnRoot::Mut(root) => root.buf.as_ref(),
-            TxnRoot::New(root) => root.buf.as_ref().unwrap().as_ref(),
+            TxnRoot::New(root) => root.buf.as_ref(),
         }
     }
 }
@@ -314,8 +314,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             bail!("path is empty")
         }
 
-        let mut key_iter: std::iter::Peekable<crate::key::KeyPathIter<'_>> =
-            path.as_ref().into_iter().peekable();
+        let mut key_iter = path.as_ref().into_iter().peekable();
         let mut path_buf = KeyPathBuf::new();
         let mut i: usize = 0;
 
@@ -408,29 +407,29 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             bail!("path is empty")
         }
 
-        let mut key_iter = path.as_ref().into_iter().peekable();
-        let mut path_buf = KeyPathBuf::new();
-        let mut i: usize = 0;
+        // let mut key_iter = path.as_ref().into_iter().peekable();
+        // let mut path_buf = KeyPathBuf::new();
+        // let mut i: usize = 0;
 
-        // let mut txn_root = match self.roots.root.as_ref() {
-        //     Some(mut mem_root) => {
+        // let txn_root = match self.roots.root.as_mut() {
+        //     Some(cur_mem_root) => {
+        //         let mut mem_root: &mut _ = cur_mem_root;
         //         while i < len - 1 {
-        //             let key = key_iter.peek().unwrap();
+        //             let key = *key_iter.peek().unwrap();
 
-        //             if let Some(next) = mem_root.children.get_mut(key) {
-        //                 mem_root = next;
-        //             } else {
-        //                 break;
-        //             }
+        //             mem_root = match mem_root.children.get_mut(key) {
+        //                 Some(next) => next,
+        //                 None => break,
+        //             };
 
         //             key_iter.next();
         //             path_buf.push(key);
         //             i += 1;
         //         }
-        //         &mut mem_root
+        //         mem_root
         //     }
         //     None => {
-        //         let (_, buf, _, _) = read_root_w_retry(
+        //         let (front, buf, back, _) = read_root_w_retry(
         //             self.db,
         //             &path_buf,
         //             self.db.meta.root1(),
@@ -438,10 +437,29 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         //             Duration::from_millis(0),
         //         )
         //         .await?;
-        //         self.roots.root = Some(KeyTrieNode::new(TxnRoot::Cache(TxnCacheRoot { buf })));
+
+        //         self.roots.root = Some(KeyTrieNode::new(
+        //             match self.ops.root.as_ref().unwrap().value() {
+        //                 LockType::Read | LockType::ReadChildWrite | LockType::ReadRecursive => {
+        //                     TxnRoot::Cache(TxnCacheRoot { buf })
+        //                 }
+        //                 LockType::Write => {
+        //                     let lalloc = Lalloc::from(buf.as_ref());
+        //                     let lalloc = TxnMutRootLalloc {
+        //                         fb: FrontBack::new(front, back),
+        //                         buf: buf.as_ref().to_vec().into_boxed_slice(),
+        //                         lalloc,
+        //                     };
+        //                     TxnRoot::Mut(TxnMutRoot { buf, lalloc })
+        //                 }
+        //             },
+        //         ));
+
         //         self.roots.root.as_mut().unwrap()
         //     }
         // };
+
+        ////// above was working on
 
         // while i < len - 1 {
         //     let key = key_iter.next().unwrap();

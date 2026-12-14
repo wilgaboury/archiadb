@@ -281,6 +281,14 @@ impl<B: BlockIo> Flux<B> {
     }
 }
 
+impl<B: BlockIo> Drop for Flux<B> {
+    fn drop(&mut self) {
+        for (_k, ptr) in self.map.drain() {
+            Self::dealloc(ptr);
+        }
+    }
+}
+
 impl<B: BlockIo> AsRef<[u8]> for FluxBuf<B> {
     fn as_ref(&self) -> &[u8] {
         match self {

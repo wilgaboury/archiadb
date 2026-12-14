@@ -127,6 +127,22 @@ impl Lalloc {
         }
     }
 
+    pub(crate) fn from(root: &[u8]) -> Self {
+        let header = from_bytes::<BNodeRootHeader>(root);
+        Self {
+            arena: header.arena.to_mem(),
+            orig_next: header.arena.next.get(),
+
+            clean: if header.free.get() != 0 {
+                Some(header.free.get())
+            } else {
+                None
+            },
+            free: Vec::new(),
+            deferred: Vec::new(),
+        }
+    }
+
     pub(crate) fn free_in_mem_page(&mut self, pg_idx: PgIdx) {
         self.free.push(pg_idx);
     }
