@@ -275,6 +275,12 @@ impl<T> Drop for LockVec<T> {
     }
 }
 
+pub(crate) fn corrupt_checksum(buf: &mut [u8]) {
+    let len = buf.len();
+    let checksum = from_bytes_mut::<ChecksumDisk>(&mut buf[len - size_of::<ChecksumDisk>()..]);
+    checksum.set(checksum.get() + 1);
+}
+
 #[coverage(off)]
 #[cfg(test)]
 mod tests {
@@ -290,7 +296,7 @@ mod tests {
     use crate::{
         bio::{BlockIo, WriteOptions},
         key_path,
-        test::{TmpDir, corrupt_checksum},
+        test::TmpDir,
     };
 
     use super::*;

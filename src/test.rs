@@ -30,12 +30,6 @@ use crate::{
 
 pub(crate) const DEFAULT_FILE_PATH: &str = "test.db";
 
-pub(crate) fn corrupt_checksum(buf: &mut [u8]) {
-    let len = buf.len();
-    let checksum = from_bytes_mut::<ChecksumDisk>(&mut buf[len - size_of::<ChecksumDisk>()..]);
-    checksum.set(checksum.get() + 1);
-}
-
 pub(crate) async fn retry_until_success_tokio<F, R>(
     f: F,
     retry_delay: Duration,

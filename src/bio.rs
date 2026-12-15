@@ -52,16 +52,19 @@ impl<Buf> PageReadResultExt<Buf> for PageReadResult<Buf> {
     }
 }
 
-#[derive(Builder)]
+#[derive(Builder, Clone)]
 pub struct WriteOptions {
     #[builder(default = true)]
     pub(crate) update_checksum: bool,
+    #[builder(default = false)]
+    pub(crate) overwrite: bool,
 }
 
 impl Default for WriteOptions {
     fn default() -> Self {
         Self {
             update_checksum: true,
+            overwrite: false,
         }
     }
 }
