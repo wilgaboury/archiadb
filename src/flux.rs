@@ -2,7 +2,11 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
-use crate::{bio::BlockIo, lalloc::LallocCtx, uint::PgIdx};
+use crate::{
+    bio::{BlockIo, PageReadError, PageReadResultExt},
+    lalloc::LallocCtx,
+    uint::PgIdx,
+};
 
 /// Answers this question: was a given page allocated during the current transaction?
 ///
@@ -108,7 +112,7 @@ impl<B: BlockIo> Flux<B> {
 
     pub(crate) async fn read(&self, idx: u64) -> Result<FluxBuf<B>> {
         match self.map.get(&idx) {
-            None => Ok(FluxBuf::Disk(idx, self.bio.read(idx).await?)),
+            None => Ok(FluxBuf::Disk(idx, self.bio.read(idx).await.checked()?)),
             Some(ptr) => {
                 let value = unsafe { &mut **ptr };
 
@@ -154,7 +158,11 @@ impl<B: BlockIo> Flux<B> {
     {
         match self.map.get(&idx) {
             None => {
-                let buf = self.bio.read(idx).await?;
+                let buf = self
+                    .bio
+                    .read(idx)
+                    .await
+                    .map_err(PageReadError::into_anyhow)?;
                 let ptr = Box::into_raw(Box::new(FluxMapValue {
                     state: FluxMapValueState::Owned,
                     buf,

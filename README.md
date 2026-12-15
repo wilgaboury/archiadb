@@ -29,6 +29,7 @@ Like other OLTP data stores, the paradigm is defined by how records are organize
     - crash-safe with O(1) recovery complexity, no WAL replay or integrity check needed
     - does not assume [powersafe overwrite](https://sqlite.org/psow.html)
 - completely unopinionated about key/value serialization
+- optional data replication and repair, within single file
 - relies on async rust, but is fully runtime agnostic
 - utilizes io_uring and direct I/O when possible
 

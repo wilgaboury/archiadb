@@ -11,7 +11,7 @@ use anyhow::Result;
 use rand::{Rng, RngCore};
 
 use crate::{
-    bio::{BlockIo, BlockIoDefault, BlockIoRapidHash},
+    bio::{BlockIo, BlockIoDefault, BlockIoRapidHash, PageReadResultExt},
     bnode::BNodeRootHeader,
     db::{Db, TxnMutRootLalloc},
     defer::{Defer, DeferGuard},
@@ -239,7 +239,7 @@ pub(crate) async fn init_basic_mem_db<'a, B: BlockIo>(
         bio.write(3, buf2).await?;
     }
 
-    let root_buf = bio.read(2).await?;
+    let root_buf = bio.read(2).await.checked()?;
 
     Ok(TestLallocCtx {
         galloc: Galloc::new(),
@@ -301,8 +301,8 @@ impl PageReachability {
 pub(crate) async fn analyze_page_reachability<B: BlockIo>(bio: &B) -> Result<PageReachability> {
     let mut reach = PageReachability::new();
 
-    let m1 = bio.read(0).await?;
-    let m2 = bio.read(1).await?;
+    let m1 = bio.read(0).await.checked()?;
+    let m2 = bio.read(1).await.checked()?;
     let (_, meta_buf, _, _) = order_front_back((), m1, (), m2, meta_header_version)?;
 
     reach.used.insert(0);
@@ -326,7 +326,7 @@ pub(crate) async fn analyze_reachability_btree_root<B: BlockIo>(
         root_idx_1,
         root_idx_2,
         &mut (),
-        &mut async |idx, _| bio.read(idx).await,
+        &mut async |idx, _| bio.read(idx).await.checked(),
         &mut |data, _| match data {
             PageVisitData::Full { idx, .. } => {
                 reach.used.insert(idx);

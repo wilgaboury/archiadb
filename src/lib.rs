@@ -17,6 +17,7 @@ pub mod key;
 pub mod lalloc;
 pub mod lock;
 pub mod meta;
+pub mod replicate;
 pub mod trie;
 pub mod uint;
 pub mod uring;

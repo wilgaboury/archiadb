@@ -34,7 +34,7 @@ use rustix::fs::fstatvfs;
 use thiserror::Error;
 
 use crate::{
-    bio::BlockIo,
+    bio::{BlockIo, PageReadError, PageReadResult, WriteOptions},
     file::DbFile,
     uint::{InPgIdx, PgIdx},
     util::{catch_unwind_anyhow, fs_block_size},
@@ -411,7 +411,7 @@ impl BlockIo for BlockIoUring {
         buf
     }
 
-    async fn read(&self, pg_idx: u64) -> Result<PageBuf> {
+    async fn read(&self, pg_idx: u64) -> PageReadResult<PageBuf> {
         struct ReadFuture<'a> {
             fio: &'a BlockIoUring,
             idx: u64,
@@ -419,7 +419,7 @@ impl BlockIo for BlockIoUring {
         }
 
         impl<'a> Future for ReadFuture<'a> {
-            type Output = Result<PageBuf>;
+            type Output = PageReadResult<PageBuf>;
 
             fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
                 let mut state = self.state.lock();
@@ -444,12 +444,12 @@ impl BlockIo for BlockIoUring {
                     }
                     ReadState::Ready(data) => {
                         *state = ReadState::Done;
-                        Poll::Ready(Ok(data))
+                        Poll::Ready(PageReadResult::Ok(data))
                     }
                     ReadState::Done => Poll::Pending,
                     ReadState::Err => {
                         *state = ReadState::Done;
-                        Poll::Ready(Err(anyhow!("Failed to read page")))
+                        Poll::Ready(Err(PageReadError::Other(anyhow!("Failed to read page"))))
                     }
                 }
             }
@@ -463,7 +463,12 @@ impl BlockIo for BlockIoUring {
         .await
     }
 
-    fn write(&self, pg_idx: u64, buf: PageBuf) -> impl Future<Output = Result<()>> {
+    fn write_with_options(
+        &self,
+        pg_idx: u64,
+        buf: PageBuf,
+        _options: &WriteOptions,
+    ) -> impl Future<Output = Result<()>> {
         struct WriteFuture<'a> {
             fio: &'a BlockIoUring,
             pg_idx: u64,
@@ -1114,6 +1119,7 @@ mod tests {
     use tokio::{spawn, time::sleep};
 
     use crate::{
+        bio::PageReadResultExt,
         meta::NUM_HEADER_PAGES,
         test::{TmpDir, retry_until_success_tokio},
         util::update_checksum,
@@ -1286,7 +1292,7 @@ mod tests {
             fs::metadata(bio.inner.file().path())?.len()
         );
 
-        let _read_test = bio.read_unchecked(0).await?;
+        let _read_test = bio.read(0).await.unchecked()?;
 
         bio.alloc(1000).await?;
         assert!(1000 <= fs::metadata(bio.inner.file().path())?.len());
@@ -1295,7 +1301,7 @@ mod tests {
             fs::metadata(bio.inner.file().path())?.len()
         );
 
-        let _read_test = bio.read_unchecked(5).await?;
+        let _read_test = bio.read(5).await.unchecked()?;
 
         Ok(())
     }

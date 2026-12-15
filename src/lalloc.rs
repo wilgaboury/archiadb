@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    bio::BlockIo,
+    bio::{BlockIo, PageReadResultExt},
     bnode::{BNodeRootHeader, in_pg_size_of},
     db::TxnMutRootLalloc,
     defer::DeferGuard,
@@ -307,7 +307,7 @@ pub(crate) async fn load_fl_node<B: BlockIo>(
     lalloc: &mut Lalloc,
     fl_n_idx: PgIdx,
 ) -> Result<PgIdx> {
-    let buf = bio.read(fl_n_idx).await?;
+    let buf = bio.read(fl_n_idx).await.checked()?;
     free_on_disk_pg(lalloc, defer_guard, fl_n_idx);
 
     let header = from_bytes::<FreeListHeader>(buf.as_ref());

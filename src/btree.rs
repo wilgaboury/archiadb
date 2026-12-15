@@ -1,7 +1,7 @@
 use anyhow::{Ok, Result, bail};
 
 use crate::{
-    bio::BlockIo,
+    bio::{BlockIo, PageReadResultExt},
     bnode::{
         self, BNodeBuf, BNodeHeader, BNodeKind, BNodeRootHeader, LeafValue, LeafValueGetResult,
         SearchResult, SlotDisk, get_key_inner, get_key_leaf, get_page_ptr, get_value_leaf,
@@ -683,7 +683,7 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
                     pg_idx_1,
                     pg_idx_2,
                     &mut (),
-                    &mut async |idx, _| ctx.bio.read(idx).await,
+                    &mut async |idx, _| ctx.bio.read(idx).await.checked(),
                     &mut |data, _| {
                         flux.remove(data.idx());
 

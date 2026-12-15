@@ -186,8 +186,10 @@ impl MetaHandler {
 
     #[cfg(test)]
     pub(crate) async fn from_bio<B: BlockIo>(bio: &B) -> Result<Self> {
-        let front = Box::from(bio.read(0).await?.as_ref());
-        let back = Box::from(bio.read(1).await?.as_ref());
+        use crate::bio::PageReadResultExt;
+
+        let front = Box::from(bio.read(0).await.checked()?.as_ref());
+        let back = Box::from(bio.read(1).await.checked()?.as_ref());
         Ok(Self::from_bufs(front, back, true))
     }
 

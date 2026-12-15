@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 
 use crate::{
-    bio::{BlockIo, BlockIoDefault},
+    bio::{BlockIo, BlockIoDefault, PageReadResultExt},
     bnode::BNodeRootHeader,
     db::DbInner,
     key::{KeyPath, KeyPathBuf},
@@ -139,8 +139,8 @@ pub(crate) async fn read_root_w_retry<B: BlockIo>(
 ) -> Result<(PgIdx, B::Buf, PgIdx, B::Buf)> {
     let start = Instant::now();
     loop {
-        let pg1 = db.bio.read_unchecked(pg_idx1).await?;
-        let pg2 = db.bio.read_unchecked(pg_idx2).await?;
+        let pg1 = db.bio.read(pg_idx1).await.unchecked()?;
+        let pg2 = db.bio.read(pg_idx2).await.unchecked()?;
         if let Ok(ret) = order_front_back(pg_idx1, pg1, pg_idx2, pg2, btree_header_version) {
             return Ok(ret);
         }
@@ -152,8 +152,8 @@ pub(crate) async fn read_root_w_retry<B: BlockIo>(
 
     let carc = db.write_locks.get(key.as_ref().to_owned());
     let _gaurd = carc.lock().await;
-    let pg1 = db.bio.read_unchecked(pg_idx1).await?;
-    let pg2 = db.bio.read_unchecked(pg_idx2).await?;
+    let pg1 = db.bio.read(pg_idx1).await.unchecked()?;
+    let pg2 = db.bio.read(pg_idx2).await.unchecked()?;
     order_front_back(pg_idx1, pg1, pg_idx2, pg2, btree_header_version)
 }
 
@@ -288,7 +288,7 @@ mod tests {
     };
 
     use crate::{
-        bio::BlockIo,
+        bio::{BlockIo, WriteOptions},
         key_path,
         test::{TmpDir, corrupt_checksum},
     };
@@ -385,10 +385,24 @@ mod tests {
 
         let mut buf: PageBuf = db.inner.bio.read(2).await?;
         corrupt_checksum(buf.as_mut());
-        db.inner.bio.write_unchecked(2, buf).await?;
+        db.inner
+            .bio
+            .write_with_options(
+                2,
+                buf,
+                &WriteOptions::builder().update_checksum(false).build(),
+            )
+            .await?;
         let mut buf: PageBuf = db.inner.bio.read(3).await?;
         corrupt_checksum(buf.as_mut());
-        db.inner.bio.write_unchecked(3, buf).await?;
+        db.inner
+            .bio
+            .write_with_options(
+                3,
+                buf,
+                &WriteOptions::builder().update_checksum(false).build(),
+            )
+            .await?;
         db.inner.bio.sync().await?;
 
         let db2 = db.clone();
@@ -406,7 +420,7 @@ mod tests {
 
         assert!(!task.is_finished());
 
-        let buf: PageBuf = db.inner.bio.read_unchecked(3).await?;
+        let buf: PageBuf = db.inner.bio.read(3).await.unchecked()?;
         db.inner.bio.write(3, buf).await?;
 
         task.await??;
@@ -422,11 +436,25 @@ mod tests {
 
         let mut buf: PageBuf = db.inner.bio.read(2).await?;
         corrupt_checksum(buf.as_mut());
-        db.inner.bio.write_unchecked(2, buf).await?;
+        db.inner
+            .bio
+            .write_with_options(
+                2,
+                buf,
+                &WriteOptions::builder().update_checksum(false).build(),
+            )
+            .await?;
 
         let mut buf: PageBuf = db.inner.bio.read(3).await?;
         corrupt_checksum(buf.as_mut());
-        db.inner.bio.write_unchecked(3, buf).await?;
+        db.inner
+            .bio
+            .write_with_options(
+                3,
+                buf,
+                &WriteOptions::builder().update_checksum(false).build(),
+            )
+            .await?;
 
         db.inner.bio.sync().await?;
 
@@ -450,7 +478,7 @@ mod tests {
 
         assert!(!task.is_finished());
 
-        let buf: PageBuf = db.inner.bio.read_unchecked(2).await?;
+        let buf: PageBuf = db.inner.bio.read(2).await.unchecked()?;
         db.inner.bio.write(2, buf).await?;
         db.inner.bio.sync().await?;
 

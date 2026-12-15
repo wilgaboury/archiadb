@@ -2,7 +2,7 @@ use anyhow::Result;
 use tokio::sync::Mutex;
 
 use crate::{
-    bio::BlockIo,
+    bio::{BlockIo, PageReadResultExt},
     bnode::BNodeRootHeader,
     lalloc::Arena,
     meta::MetaHandler,
@@ -88,7 +88,7 @@ pub(crate) async fn galloc_recover<B: BlockIo>(meta: &MetaHandler, bio: &B) -> R
         })
         .await;
     if front_idx != 0 && back_idx != 0 {
-        let mut root_buf = bio.read(front_idx).await?;
+        let mut root_buf = bio.read(front_idx).await.checked()?;
         galloc_no_lock(
             meta,
             bio,

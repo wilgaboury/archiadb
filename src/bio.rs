@@ -1,9 +1,12 @@
 use std::{fmt::Debug, sync::Arc};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
+use bon::Builder;
 use parking_lot::Mutex;
+use thiserror::Error;
 
 use crate::{
+    bio::PageReadError::Check,
     uint::{InPgIdx, PgIdx},
     uring::BlockIoUring,
     util::{has_valid_checksum, update_checksum},
@@ -11,23 +14,76 @@ use crate::{
 
 pub(crate) type BlockIoDefault = BlockIoRapidHash<BlockIoUring>;
 
+#[derive(Error, Debug)]
+pub enum PageReadError<Buf> {
+    #[error("page check failed")]
+    Check(Buf),
+    #[error(transparent)]
+    Other(anyhow::Error),
+}
+
+pub type PageReadResult<Buf> = Result<Buf, PageReadError<Buf>>;
+
+pub trait PageReadResultExt<Buf> {
+    fn checked(self) -> Result<Buf>;
+    fn unchecked(self) -> Result<Buf>;
+}
+
+impl<Buf> PageReadError<Buf> {
+    pub fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            PageReadError::Check(_buf) => anyhow::anyhow!("page check failed"),
+            PageReadError::Other(e) => e,
+        }
+    }
+}
+
+impl<Buf> PageReadResultExt<Buf> for PageReadResult<Buf> {
+    fn checked(self) -> Result<Buf> {
+        self.map_err(PageReadError::into_anyhow)
+    }
+
+    fn unchecked(self) -> Result<Buf> {
+        match self {
+            Ok(buf) => Ok(buf),
+            Err(Check(buf)) => Ok(buf),
+            Err(PageReadError::Other(err)) => Err(err),
+        }
+    }
+}
+
+#[derive(Builder)]
+pub struct WriteOptions {
+    #[builder(default = true)]
+    pub(crate) update_checksum: bool,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        Self {
+            update_checksum: true,
+        }
+    }
+}
+
 pub trait BlockIo: Clone + Send + Sync {
     type Buf: AsMut<[u8]> + AsRef<[u8]> + Send + Debug;
 
     fn page_size(&self) -> InPgIdx;
     fn buf(&self) -> Self::Buf;
-    fn read(&self, pg_idx: PgIdx) -> impl Future<Output = Result<Self::Buf>> + Send;
-    fn read_unchecked(&self, pg_idx: PgIdx) -> impl Future<Output = Result<Self::Buf>> + Send {
-        async move { self.read(pg_idx).await }
+    fn read(&self, pg_idx: PgIdx) -> impl Future<Output = PageReadResult<Self::Buf>> + Send;
+    fn write(&self, pg_idx: PgIdx, buf: Self::Buf) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            self.write_with_options(pg_idx, buf, &WriteOptions::default())
+                .await
+        }
     }
-    fn write(&self, pg_idx: PgIdx, buf: Self::Buf) -> impl Future<Output = Result<()>> + Send;
-    fn write_unchecked(
+    fn write_with_options(
         &self,
         pg_idx: PgIdx,
         buf: Self::Buf,
-    ) -> impl Future<Output = Result<()>> + Send {
-        async move { self.write(pg_idx, buf).await }
-    }
+        options: &WriteOptions,
+    ) -> impl Future<Output = Result<()>> + Send;
     fn alloc(&self, size: PgIdx) -> impl Future<Output = Result<()>> + Send;
     fn sync(&self) -> impl Future<Output = Result<()>> + Send;
 }
@@ -58,19 +114,24 @@ impl BlockIo for BlockIoMemory {
         vec![0; self.page_size as usize]
     }
 
-    async fn read(&self, pg_idx: PgIdx) -> Result<Self::Buf> {
+    async fn read(&self, pg_idx: PgIdx) -> PageReadResult<Self::Buf> {
         let start = pg_idx * self.page_size;
         let end = start + self.page_size;
         let data = self.data.lock();
         if end > data.len() as PgIdx {
-            return Err(anyhow::anyhow!("Read out of bounds"));
+            return Err(PageReadError::Other(anyhow::anyhow!("Read out of bounds")));
         }
         let buf = data[start as usize..end as usize].to_vec();
 
         Ok(buf)
     }
 
-    async fn write(&self, pg_idx: PgIdx, buf: Self::Buf) -> Result<()> {
+    async fn write_with_options(
+        &self,
+        pg_idx: PgIdx,
+        buf: Self::Buf,
+        _options: &WriteOptions,
+    ) -> Result<()> {
         let start = pg_idx * self.page_size;
         let end = start + self.page_size;
         let mut data = self.data.lock();
@@ -124,26 +185,25 @@ impl<B: BlockIo> BlockIo for BlockIoRapidHash<B> {
         self.inner.buf()
     }
 
-    async fn read(&self, pg_idx: PgIdx) -> Result<Self::Buf> {
+    async fn read(&self, pg_idx: PgIdx) -> PageReadResult<Self::Buf> {
         let pg = self.inner.read(pg_idx).await?;
 
         if !has_valid_checksum(pg.as_ref()) {
-            bail!("checksum mismatch")
+            return Result::Err(PageReadError::Check(pg));
         }
 
-        std::result::Result::Ok(pg)
+        Result::Ok(pg)
     }
 
-    async fn read_unchecked(&self, pg_idx: PgIdx) -> Result<Self::Buf> {
-        self.inner.read(pg_idx).await
-    }
-
-    async fn write(&self, pg_idx: PgIdx, mut buf: Self::Buf) -> Result<()> {
-        update_checksum(buf.as_mut());
-        self.inner.write(pg_idx, buf).await
-    }
-
-    async fn write_unchecked(&self, pg_idx: PgIdx, buf: Self::Buf) -> Result<()> {
+    async fn write_with_options(
+        &self,
+        pg_idx: PgIdx,
+        mut buf: Self::Buf,
+        options: &WriteOptions,
+    ) -> Result<()> {
+        if options.update_checksum {
+            update_checksum(buf.as_mut());
+        }
         self.inner.write(pg_idx, buf).await
     }
 
