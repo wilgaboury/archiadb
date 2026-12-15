@@ -1,8 +1,8 @@
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use arrayvec::ArrayVec;
 
 use crate::{
-    bio::{BlockIo, PageReadError, PageReadResult},
+    bio::{BlockIo, PageReadError, PageReadResult, WriteOptions},
     uint::{InPgIdx, PgIdx},
 };
 
@@ -11,7 +11,7 @@ const MAX_REPLICATIONS_MIN_ONE: usize = MAX_REPLICATIONS - 1;
 
 #[derive(Clone)]
 struct BlockIoReplicate<B: BlockIo> {
-    replications: PgIdx,
+    replications: usize,
     inner: B,
 }
 
@@ -27,7 +27,7 @@ impl<B: BlockIo> BlockIo for BlockIoReplicate<B> {
     }
 
     async fn read(&self, pg_idx: PgIdx) -> PageReadResult<Self::Buf> {
-        let pg_idx = pg_idx * self.replications;
+        let pg_idx = pg_idx * self.replications as PgIdx;
         let mut bufs: ArrayVec<Self::Buf, MAX_REPLICATIONS_MIN_ONE> = ArrayVec::new();
         let good_buf;
         loop {
@@ -39,8 +39,8 @@ impl<B: BlockIo> BlockIo for BlockIoReplicate<B> {
                     break;
                 }
                 Err(PageReadError::Check(buf)) => {
-                    if bufs.len() == MAX_REPLICATIONS_MIN_ONE {
-                        return Err(PageReadError::Other(anyhow!("every replica is corrupted")));
+                    if bufs.len() >= self.replications {
+                        return Err(PageReadError::Check(buf));
                     }
                     bufs.push(buf);
                 }
@@ -65,14 +65,31 @@ impl<B: BlockIo> BlockIo for BlockIoReplicate<B> {
 
     async fn write_with_options(
         &self,
-        _pg_idx: crate::uint::PgIdx,
-        _buf: Self::Buf,
-        _options: &crate::bio::WriteOptions,
+        pg_idx: PgIdx,
+        buf: Self::Buf,
+        options: &WriteOptions,
     ) -> Result<()> {
-        todo!()
+        let pg_idx = pg_idx * self.replications as PgIdx;
+        let mut futs: ArrayVec<_, MAX_REPLICATIONS> = ArrayVec::new();
+        for i in 0u64..((self.replications - 1) as PgIdx) {
+            let mut copy_buf = self.inner.buf();
+            copy_buf.as_mut().copy_from_slice(buf.as_ref());
+            futs.push(self.inner.write_with_options(pg_idx + i, copy_buf, options))
+        }
+        futs.push(self.inner.write_with_options(
+            pg_idx + (self.replications - 1) as PgIdx,
+            buf,
+            options,
+        ));
+
+        while let Some(fut) = futs.pop() {
+            fut.await?;
+        }
+
+        Ok(())
     }
 
-    async fn alloc(&self, size: crate::uint::PgIdx) -> Result<()> {
+    async fn alloc(&self, size: PgIdx) -> Result<()> {
         self.inner.alloc(size * self.replications as PgIdx).await
     }
 
