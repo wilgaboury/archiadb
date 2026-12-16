@@ -12,7 +12,6 @@ Add galloc tmp arena in reachability analysis
 
 Consider changing flux buf so that it just hands out normal references instead of ownership and ref cells. Multiple overlapping scans should work (multi read same page), but currently will panic. Regular borrowing rules might be more sensible but may also introduce a lot of lifetime complexity to the code.
 
-
 bio: default to fdatasync when alloc has not been called.
 
 for improved remaining locked mem use procedure:
@@ -20,6 +19,8 @@ for improved remaining locked mem use procedure:
 2. Read your current locked amount from /proc/self/status, field VmLck.
 3. Subtract, ideally on page boundaries.
 
+In order to initialize bio first (needed for proper meta replication), separate out probe page size from meta init
+
 Outstanding Pre 1.0 Work
 - Support other platforms - Windows, OSX, BSD, Posix
-- Add synchronous unsafe C API (pollster)
+- Add synchronous C API (pollster)

@@ -22,9 +22,7 @@ use crate::{
     meta::{Meta, MetaHandler},
     uint::PgIdx,
     uring::BlockIoUring,
-    util::{
-        ChecksumDisk, FrontBack, from_bytes, from_bytes_mut, meta_header_version, order_front_back,
-    },
+    util::{FrontBack, from_bytes, from_bytes_mut, meta_header_version, order_front_back},
     visit::{PageVisitData, visit_pages_btree_root},
 };
 

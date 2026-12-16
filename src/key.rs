@@ -1,4 +1,4 @@
-use std::borrow::Borrow;
+use std::{borrow::Borrow, ops::BitOr};
 
 use crate::util::{MAX_KEY_PATH_LEN, MAX_KEY_SIZE};
 
@@ -131,6 +131,46 @@ impl Borrow<KeyPath> for KeyPathBuf {
 impl Default for KeyPathBuf {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl BitOr<&[u8]> for KeyPathBuf {
+    type Output = KeyPathBuf;
+
+    fn bitor(mut self, rhs: &[u8]) -> Self::Output {
+        self.push(rhs);
+        self
+    }
+}
+
+impl<const N: usize> BitOr<&[u8; N]> for KeyPathBuf {
+    type Output = KeyPathBuf;
+
+    fn bitor(mut self, rhs: &[u8; N]) -> Self::Output {
+        self.push(rhs);
+        self
+    }
+}
+
+impl BitOr<&KeyPath> for KeyPathBuf {
+    type Output = KeyPathBuf;
+
+    fn bitor(mut self, rhs: &KeyPath) -> Self::Output {
+        for key in rhs {
+            self.push(key);
+        }
+        self
+    }
+}
+
+impl BitOr<&KeyPathBuf> for KeyPathBuf {
+    type Output = KeyPathBuf;
+
+    fn bitor(mut self, rhs: &KeyPathBuf) -> Self::Output {
+        for key in rhs.as_path() {
+            self.push(key);
+        }
+        self
     }
 }
 
@@ -428,5 +468,52 @@ mod tests {
         // Test PartialOrd
         assert_eq!(path_a1.partial_cmp(path_a2), Some(Ordering::Equal));
         assert_eq!(buf_a1.partial_cmp(&buf_a2), Some(Ordering::Equal));
+    }
+
+    #[test]
+    fn test_bitor() {
+        // BitOr<&[u8; N]>: append byte string literals directly
+        let result = KeyPathBuf::new() | b"a";
+        assert_eq!(result.as_path(), key_path![b"a"]);
+        let result = result | b"b" | b"c";
+        assert_eq!(result.as_path(), key_path![b"a", b"b", b"c"]);
+
+        // BitOr<&[u8]>: runtime slices
+        let dynamic: &[u8] = b"dyn";
+        let result = KeyPathBuf::new() | b"x" | dynamic;
+        assert_eq!(result.as_path(), key_path![b"x", b"dyn"]);
+
+        // Empty slice is still a valid segment
+        let empty: &[u8] = b"";
+        let result = KeyPathBuf::new() | b"x" | empty;
+        assert_eq!(result.as_path(), key_path![b"x", b""]);
+
+        // Oversized slice is ignored (delegates to push's guard)
+        let big = vec![0u8; MAX_KEY_SIZE + 1];
+        let result = KeyPathBuf::new() | b"keep" | big.as_slice();
+        assert_eq!(result.as_path(), key_path![b"keep"]);
+
+        // BitOr<&KeyPath>: append every segment of a borrowed KeyPath
+        let result = KeyPathBuf::new() | b"start" | key_path![b"mid", b"end"];
+        assert_eq!(result.as_path(), key_path![b"start", b"mid", b"end"]);
+        let result = KeyPathBuf::new() | key_path![];
+        assert_eq!(result.as_path(), key_path![]);
+
+        // BitOr<&KeyPathBuf>: append another owned buffer's segments
+        let rhs = KeyPathBuf::new() | b"r1" | b"r2";
+        let result = KeyPathBuf::new() | b"l" | &rhs;
+        assert_eq!(result.as_path(), key_path![b"l", b"r1", b"r2"]);
+        let result = KeyPathBuf::new() | b"z" | &KeyPathBuf::new();
+        assert_eq!(result.as_path(), key_path![b"z"]);
+
+        // All overloads agree for equivalent RHS content
+        let from_literal = KeyPathBuf::new() | b"prefix" | b"suffix";
+        let from_slice = KeyPathBuf::new() | b"prefix" | b"suffix".as_slice();
+        let from_key_path = KeyPathBuf::new() | b"prefix" | key_path![b"suffix"];
+        let from_key_path_buf = KeyPathBuf::new() | b"prefix" | &(KeyPathBuf::new() | b"suffix");
+        assert_eq!(from_literal.as_path(), key_path![b"prefix", b"suffix"]);
+        assert_eq!(from_slice.as_path(), from_literal.as_path());
+        assert_eq!(from_key_path.as_path(), from_literal.as_path());
+        assert_eq!(from_key_path_buf.as_path(), from_literal.as_path());
     }
 }
