@@ -29,7 +29,7 @@ pub(crate) const NUM_HEADER_PAGES: u64 = 2;
 pub(crate) enum FmtVer {
     V1 = 0,
 }
-type FmtVerDisk = U16;
+pub(crate) type FmtVerDisk = U16;
 
 const CUR_FMT_VER: FmtVer = FmtVer::V1;
 
@@ -50,6 +50,7 @@ pub(crate) struct Meta {
 
     pub(crate) fmt_ver: FmtVerDisk,
     pub(crate) pg_size: InPgIdxDisk,
+    pub(crate) replicas: u8,
     pub(crate) root1: PgIdxDisk,
     pub(crate) root2: PgIdxDisk,
 
@@ -70,6 +71,7 @@ impl Meta {
         self.magic.set(MAGIC);
         self.fmt_ver.set(CUR_FMT_VER as u64);
         self.pg_size.set(page_size);
+        self.replicas = 0;
         self.root1.set(NUM_HEADER_PAGES);
         self.root2.set(NUM_HEADER_PAGES + 1);
 
