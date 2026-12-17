@@ -24,28 +24,47 @@ pub struct DbFile {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpenOption {
-    OpenOrCreate,
     JustOpen,
+    JustCreate,
+    OpenOrCreate,
 }
 
 impl DbFile {
     pub fn open<P: AsRef<Path>>(path: P, open_option: OpenOption) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(open_option == OpenOrCreate)
-            .open(path.as_ref())?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        options.write(true);
+        match open_option {
+            OpenOption::JustOpen => {
+                // no-op
+            }
+            OpenOption::JustCreate => {
+                options.create_new(true);
+            }
+            OpenOrCreate => {
+                options.create(true);
+            }
+        }
+        let file = options.open(path.as_ref())?;
 
         file.try_lock()?; // prevent multiple processes from operating on the same file
 
         if file.metadata()?.len() > 0 {
+            if open_option == OpenOption::JustOpen {
+                bail!("file is empty, failed to just open, must reinitialize")
+            }
+
             return Ok(Self {
                 path: path.as_ref().to_path_buf(),
                 file,
             });
         }
 
-        todo!("init")
+        // TODO: actually initialize the file
+        return Ok(Self {
+            path: path.as_ref().to_path_buf(),
+            file,
+        });
     }
 
     pub fn path(&self) -> &Path {

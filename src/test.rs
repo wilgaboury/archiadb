@@ -15,7 +15,7 @@ use crate::{
     bnode::BNodeRootHeader,
     db::{Db, TxnMutRootLalloc},
     defer::{Defer, DeferGuard},
-    file::DbFile,
+    file::{DbFile, OpenOption},
     flux::Flux,
     galloc::Galloc,
     lalloc::{Arena, LallocCtx, write_fl_and_reset},
@@ -98,7 +98,7 @@ impl TmpDir {
     }
 
     pub fn file_at<P: AsRef<Path>>(&self, path: P) -> Result<DbFile> {
-        DbFile::open(self.path.join(path.as_ref()))
+        DbFile::open(self.path.join(path.as_ref()), OpenOption::OpenOrCreate)
     }
 
     pub fn file_raw(&self) -> Result<File> {

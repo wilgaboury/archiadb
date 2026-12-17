@@ -11,7 +11,7 @@ use crate::{
     bnode::{BNodeRootHeader, LeafValue},
     btree::{self, BTreeGetResult},
     defer::{Defer, DeferGuard},
-    file::DbFile,
+    file::{DbFile, OpenOption},
     flux::{Flux, FluxBufMut},
     galloc::{Galloc, galloc_recover},
     karc::Karc,
@@ -65,7 +65,7 @@ impl Db<BlockIoDefault> {
         page_buf_pool: Option<usize>,
         generic_op_state_pool: Option<usize>,
     ) -> Result<Self> {
-        let file = Arc::new(DbFile::open(path)?);
+        let file = Arc::new(DbFile::open(path, OpenOption::OpenOrCreate)?);
         let meta = MetaHandler::from_file(&file.file())?;
         let bio = BlockIoRapidHash::new(BlockIoUring::new(
             file.clone(),
