@@ -21,7 +21,8 @@ use crate::{
 
 pub(crate) type MagicType = u128;
 pub(crate) type MagicTypeDisk = U128;
-pub(crate) const MAGIC: MagicType = 0xa90e3b4b1b0833499933888e3933af0d; // Random GUID
+/// Random GUID with the last byte set to 255, to signify meta block
+pub(crate) const MAGIC: MagicType = 0xa90e_3b4b_1b08_3349_9933_888e_3933_afff;
 pub(crate) const NUM_HEADER_PAGES: u64 = 2;
 
 #[repr(u16)]

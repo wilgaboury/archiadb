@@ -8,7 +8,8 @@
 
 **NOTE: This is currently a work in progress; nothing here is fully implemented.**
 
-The 60s called and they want their database technology back. ArchiaDB is a modern hierarchical embedded OLTP database.
+The 60s called and they want their technology back. ArchiaDB is a hierarchical embedded OLTP database; a modern take on an old idea.
+
 
 ### AI Disclosure
 
@@ -28,7 +29,7 @@ Like other OLTP data stores, the paradigm is defined by how records are organize
 - uses copy-on-write data structures
     - crash-safe with O(1) nearly instant recovery, no WAL replay or integrity check needed
     - does not assume [powersafe overwrite](https://sqlite.org/psow.html)
-- optional continuous data replication and repair, within single file
+- optional continuous data replication and repair, using single file or multiple
 - completely unopinionated about key/value serialization
 - relies on async rust, but is fully runtime agnostic
 - utilizes io_uring and direct I/O when possible
