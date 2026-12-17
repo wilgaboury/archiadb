@@ -40,13 +40,13 @@ impl TryFrom<u8> for Replicas {
 }
 
 #[derive(Clone)]
-pub(crate) struct BlockIoReplicate<B: BlockIo> {
+pub(crate) struct BlockIoReplicateIntern<B: BlockIo> {
     replicas: Replicas,
     stripe: u64,
     inner: B,
 }
 
-impl<B: BlockIo> BlockIoReplicate<B> {
+impl<B: BlockIo> BlockIoReplicateIntern<B> {
     pub(crate) fn new(replicas: Replicas, stripe: u64, inner: B) -> Self {
         Self {
             replicas,
@@ -63,7 +63,7 @@ impl<B: BlockIo> BlockIoReplicate<B> {
     }
 }
 
-impl<B: BlockIo> BlockIo for BlockIoReplicate<B> {
+impl<B: BlockIo> BlockIo for BlockIoReplicateIntern<B> {
     type Buf = B::Buf;
 
     fn page_size(&self) -> InPgIdx {
@@ -137,9 +137,7 @@ impl<B: BlockIo> BlockIo for BlockIoReplicate<B> {
                 let mut futs: ArrayVec<_, MAX_REPLICATIONS> = ArrayVec::new();
                 for i in 0..self.replicas as PgIdx {
                     let mut buf = self.inner.buf();
-                    buf.as_mut().fill(0);
-                    update_checksum(buf.as_mut());
-                    corrupt_checksum(buf.as_mut()); // intentially write bad data
+                    clear_corrupt_buf(buf.as_mut());
 
                     futs.push(self.inner.write_with_options(
                         self.map_idx(pg_idx, i),
@@ -196,6 +194,119 @@ impl<B: BlockIo> BlockIo for BlockIoReplicate<B> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct BlockIoReplicateExtern<B: BlockIo> {
+    first: B,
+    second: B,
+}
+
+impl<B: BlockIo> BlockIoReplicateExtern<B> {
+    pub(crate) fn new(first: B, second: B) -> Self {
+        assert!(first.page_size() == second.page_size());
+        Self { first, second }
+    }
+}
+
+impl<B: BlockIo> BlockIo for BlockIoReplicateExtern<B> {
+    type Buf = B::Buf;
+
+    fn page_size(&self) -> InPgIdx {
+        self.first.page_size()
+    }
+
+    fn buf(&self) -> Self::Buf {
+        self.first.buf()
+    }
+
+    async fn read(&self, pg_idx: PgIdx) -> PageReadResult<Self::Buf> {
+        match self.first.read(pg_idx).await {
+            Ok(buf) => Ok(buf),
+            Err(_) => match self.second.read(pg_idx).await {
+                Ok(sbuf) => {
+                    let mut copy = self.first.buf();
+                    copy.as_mut().copy_from_slice(sbuf.as_ref());
+                    self.first
+                        .write(pg_idx, copy)
+                        .await
+                        .map_err(|e| PageReadError::<Self::Buf>::Other(e))?;
+                    let mut ret = self.first.buf();
+                    ret.as_mut().copy_from_slice(sbuf.as_ref());
+                    Ok(ret)
+                }
+                Err(e) => Err(e),
+            },
+        }
+    }
+
+    async fn write_with_options(
+        &self,
+        pg_idx: PgIdx,
+        buf: Self::Buf,
+        options: &WriteOptions,
+    ) -> Result<()> {
+        if options.overwrite {
+            let mut b1 = self.first.buf();
+            let mut b2 = self.second.buf();
+            clear_corrupt_buf(b1.as_mut());
+            clear_corrupt_buf(b2.as_mut());
+
+            let mut options = options.clone();
+            options.update_checksum = false;
+            {
+                join_results(futures::join!(
+                    self.first.write_with_options(pg_idx, b1, &options),
+                    self.second.write_with_options(pg_idx, b2, &options)
+                ))?
+            }
+
+            self.sync().await?;
+        }
+
+        #[cfg(test)]
+        {
+            use anyhow::anyhow;
+            use std::sync::atomic::Ordering;
+
+            if FAIL_AFTER_CLEAR.load(Ordering::Acquire) {
+                return Err(anyhow!("failing here for test"));
+            }
+        }
+
+        let mut sbuf = self.second.buf();
+        sbuf.as_mut().copy_from_slice(buf.as_ref());
+
+        join_results(futures::join!(
+            self.first.write_with_options(pg_idx, buf, &options),
+            self.second.write_with_options(pg_idx, sbuf, &options)
+        ))
+    }
+
+    async fn alloc(&self, size: PgIdx) -> Result<()> {
+        join_results(futures::join!(
+            self.first.alloc(size),
+            self.second.alloc(size)
+        ))
+    }
+
+    async fn sync(&self) -> Result<()> {
+        join_results(futures::join!(self.first.sync(), self.second.sync()))
+    }
+}
+
+fn clear_corrupt_buf(buf: &mut [u8]) {
+    buf.fill(0);
+    update_checksum(buf);
+    corrupt_checksum(buf);
+}
+
+fn join_results<R, E>(tup: (Result<R, E>, Result<R, E>)) -> Result<R, E> {
+    match tup {
+        (Ok(r), Ok(_)) => Ok(r),
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(e),
+    }
+}
+
 #[coverage(off)]
 #[cfg(test)]
 mod tests {
@@ -205,16 +316,18 @@ mod tests {
 
     use crate::{
         bio::{BlockIo, BlockIoMemory, BlockIoRapidHash, PageReadResultExt, WriteOptions},
-        replicate::{BlockIoReplicate, FAIL_AFTER_CLEAR, Replicas},
+        replicate::{BlockIoReplicateExtern, BlockIoReplicateIntern, FAIL_AFTER_CLEAR, Replicas},
         uring::MIN_PAGE_SIZE,
         util::{corrupt_checksum, update_checksum},
     };
 
     #[tokio::test]
-    async fn check_basic() -> Result<()> {
+    async fn check_single_basic() -> Result<()> {
+        FAIL_AFTER_CLEAR.store(false, Ordering::Release);
+
         let ubio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
         ubio.alloc(4).await?;
-        let bio = BlockIoReplicate::new(Replicas::FOUR, 1, ubio.clone());
+        let bio = BlockIoReplicateIntern::new(Replicas::FOUR, 1, ubio.clone());
 
         // clear
         for i in 0..4 {
@@ -295,9 +408,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_striping() -> Result<()> {
+    async fn check_single_striping() -> Result<()> {
+        FAIL_AFTER_CLEAR.store(false, Ordering::Release);
+
         let ubio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
-        let bio = BlockIoReplicate::new(Replicas::FOUR, 2, ubio.clone());
+        let bio = BlockIoReplicateIntern::new(Replicas::FOUR, 2, ubio.clone());
         bio.alloc(4).await?; // 2 * ceil_div(4,2) * 4 = 16 physical pages
 
         let mut a = bio.buf();
@@ -324,6 +439,77 @@ mod tests {
             assert_eq!(ubio.read(8 + 2 * i).await.unchecked()?, c);
             assert_eq!(ubio.read(8 + 2 * i + 1).await.unchecked()?, d);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn check_multi() -> Result<()> {
+        FAIL_AFTER_CLEAR.store(false, Ordering::Release);
+
+        let ubio1 = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
+        ubio1.alloc(1).await?;
+        let ubio2 = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
+        ubio2.alloc(1).await?;
+
+        let bio = BlockIoReplicateExtern::new(ubio1.clone(), ubio2.clone());
+
+        {
+            let mut buf = bio.buf();
+            buf.fill(0);
+            bio.write(0, buf).await?;
+
+            let mut buf = bio.buf();
+            buf.fill(1);
+            bio.write(0, buf).await?;
+        }
+
+        let mut truth = bio.buf();
+        truth.fill(1);
+        update_checksum(&mut truth);
+
+        assert_eq!(truth, ubio1.read(0).await.unchecked()?);
+        assert_eq!(truth, ubio2.read(0).await.unchecked()?);
+        assert_eq!(truth, bio.read(0).await.unchecked()?);
+
+        {
+            let mut buf = ubio1.read(0).await?;
+            corrupt_checksum(&mut buf);
+            ubio1
+                .write_with_options(
+                    0,
+                    buf,
+                    &WriteOptions::builder().update_checksum(false).build(),
+                )
+                .await?;
+        }
+
+        assert_eq!(truth, bio.read(0).await.unchecked()?);
+        assert_eq!(truth, ubio1.read(0).await.unchecked()?);
+        assert_eq!(truth, ubio2.read(0).await.unchecked()?);
+
+        FAIL_AFTER_CLEAR.store(true, Ordering::Release);
+
+        let mut not_true1 = bio.buf();
+        not_true1.fill(2);
+        update_checksum(&mut not_true1);
+
+        let not_true2 = truth;
+
+        let _ = bio
+            .write_with_options(
+                0,
+                not_true1.clone(),
+                &WriteOptions::builder().overwrite(true).build(),
+            )
+            .await;
+
+        assert_ne!(not_true1, ubio1.read(0).await.unchecked()?);
+        assert_ne!(not_true1, ubio2.read(0).await.unchecked()?);
+        assert_ne!(not_true2, ubio1.read(0).await.unchecked()?);
+        assert_ne!(not_true2, ubio2.read(0).await.unchecked()?);
+
+        assert!(matches!(bio.read(0).await.checked(), Err(_)));
+
         Ok(())
     }
 }

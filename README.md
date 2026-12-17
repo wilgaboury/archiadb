@@ -21,7 +21,7 @@ Like other OLTP data stores, the paradigm is defined by how records are organize
 
 ## Features
 
-- strictly serializable transactions using conservative 2PL
+- strictly serializable transactions using conservative two phase locking (C2PL)
     - concurrent multi-writer when transactions do not conflict
     - transaction locking is fair and guaranteed to succeed eventually
 - non-blocking snapshot serializable read transactions
