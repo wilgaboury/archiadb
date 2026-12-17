@@ -1,11 +1,12 @@
 use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom},
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     slice,
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
 use crate::{
     bnode::in_pg_size_of,
@@ -50,8 +51,8 @@ impl DbFile {
         file.try_lock()?; // prevent multiple processes from operating on the same file
 
         if file.metadata()?.len() > 0 {
-            if open_option == OpenOption::JustOpen {
-                bail!("file is empty, failed to just open, must reinitialize")
+            if open_option == OpenOption::JustCreate {
+                bail!("file is not empty, failed to just create")
             }
 
             return Ok(Self {
@@ -60,11 +61,35 @@ impl DbFile {
             });
         }
 
-        // TODO: actually initialize the file
-        return Ok(Self {
+        if open_option == OpenOption::JustOpen {
+            bail!("file is empty or not found, failed to just open, must initialize")
+        }
+
+        let init_path = init_path(path.as_ref())?;
+        if let Err(e) = fs::remove_file(&init_path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(anyhow!(e));
+            }
+        }
+
+        let init_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&init_path)?;
+
+        init_file.try_lock()?;
+
+        // TODO: actually init file contents
+        init_file.sync_all()?;
+
+        fs::rename(init_path, &path)?;
+        fsync_parent_dir(&path)?;
+
+        Ok(Self {
             path: path.as_ref().to_path_buf(),
-            file,
-        });
+            file: init_file,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -105,5 +130,46 @@ impl DbFile {
 impl Drop for DbFile {
     fn drop(&mut self) {
         self.file.sync_all().expect("Failed to sync file on drop");
+    }
+}
+
+fn init_path(path: &Path) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("database path must point to file"))?;
+    let mut new_name = OsString::from(".");
+    new_name.push(name);
+    new_name.push(".init");
+    Ok(path.with_file_name(new_name))
+}
+
+pub fn fsync_parent_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    let parent = path
+        .as_ref()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    #[cfg(unix)]
+    {
+        File::open(parent)?.sync_all()
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(parent)?
+            .sync_all()
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = parent;
+        Ok(())
     }
 }
