@@ -36,6 +36,15 @@ pub struct CreateOptions {
     stripe: u64,
 }
 
+impl CreateOptions {
+    fn replicated() -> Self {
+        Self {
+            replicas: Replicas::TWO,
+            stripe: 512,
+        }
+    }
+}
+
 impl Default for CreateOptions {
     fn default() -> Self {
         Self {
