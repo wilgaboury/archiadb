@@ -48,6 +48,7 @@ pub(crate) struct BlockIoReplicateIntern<B: BlockIo> {
 
 impl<B: BlockIo> BlockIoReplicateIntern<B> {
     pub(crate) fn new(replicas: Replicas, stripe: u64, inner: B) -> Self {
+        assert!(stripe > 0);
         Self {
             replicas,
             stripe,
@@ -144,7 +145,7 @@ impl<B: BlockIo> BlockIo for BlockIoReplicateIntern<B> {
                     // TODO: parallelize reads
                     let idx = self.map_idx(pg_idx, i);
 
-                    // read is important here because clearing the first meta buf could cause a failure to do open file probe
+                    // read is important here because clearing the first meta buf could cause a file probe failure
                     let mut buf = self.inner.read(idx).await.unchecked()?;
                     update_checksum(buf.as_mut());
                     corrupt_checksum(buf.as_mut());

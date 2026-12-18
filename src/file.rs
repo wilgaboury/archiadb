@@ -13,12 +13,12 @@ use crate::{
     meta::Meta,
     replicate::{Replicas, logical_to_physical_intern},
     uint::{InPgIdx, PgIdx},
-    uring::{MIN_PAGE_SIZE, choose_page_size},
+    uring::{MAX_PAGE_SIZE, MIN_PAGE_SIZE, choose_page_size},
     util::{from_bytes, from_bytes_mut, update_checksum},
 };
 
 #[derive(Debug)]
-pub struct DbFile {
+pub(crate) struct DbFile {
     path: PathBuf,
     file: File,
 }
@@ -100,6 +100,7 @@ impl DbFile {
         };
 
         let init_path = init_path(path.as_ref())?;
+        // TODO: ideally we should never silently delete existing files
         if let Err(e) = fs::remove_file(&init_path) {
             if e.kind() != io::ErrorKind::NotFound {
                 return Err(anyhow!(e));
@@ -111,7 +112,6 @@ impl DbFile {
             .write(true)
             .create_new(true)
             .open(&init_path)?;
-
         init_file.try_lock()?;
 
         {
@@ -141,7 +141,7 @@ impl DbFile {
 
         init_file.sync_all()?;
         fs::rename(init_path, &path)?;
-        fsync_parent_dir(&path)?;
+        sync_parent_dir(&path)?;
 
         Ok(Self {
             path: path.as_ref().to_path_buf(),
@@ -167,40 +167,18 @@ impl DbFile {
     }
 
     pub(crate) fn probe_metadata(&self) -> Result<ProbeMetadata> {
-        // let mut file = OpenOptions::new().read(true).open(&self.path)?;
-
-        // let offset = in_pg_size_of::<MagicTypeDisk>() + in_pg_size_of::<FmtVerDisk>();
-        // let end = offset
-        //     + in_pg_size_of::<InPgIdxDisk>()
-        //     + in_pg_size_of::<u8>()
-        //     + in_pg_size_of::<PgIdxDisk>();
-
-        // if self.file.metadata()?.len() < end {
-        //     bail!("File is too small to contain metadata needed for opening")
-        // }
-
-        // let mut page_size_raw = InPgIdxDisk::new(0);
-        // let mut replicas_raw = 0u8;
-        // let mut stripe_raw = PgIdxDisk::new(0);
-        // file.seek(SeekFrom::Start(offset))?;
-        // file.read_exact(page_size_raw.as_mut_slice())?;
-        // file.seek(SeekFrom::Current(in_pg_size_of::<InPgIdxDisk>() as i64))?;
-        // file.read_exact(slice::from_mut(&mut replicas_raw))?;
-        // file.seek(SeekFrom::Current(in_pg_size_of::<u8>() as i64))?;
-        // file.read_exact(stripe_raw.as_mut_slice())?;
-
-        // let page_size = page_size_raw.get();
-        // let replicas = Replicas::try_from(replicas_raw)?;
-        // let stripe = stripe_raw.get();
-
-        // if page_size < MIN_PAGE_SIZE || page_size % MIN_PAGE_SIZE != 0 || page_size > MAX_PAGE_SIZE
-        // {
-        //     bail!("Invalid page size in metadata");
-        // }
+        // TODO: in case of issue with first block we could iterate over possible page sizes in an attempt to checksum validate the second page, then use data from there
 
         let mut buf = vec![0u8; MIN_PAGE_SIZE as usize].into_boxed_slice();
         self.read_at(0, &mut buf)?;
         let meta = from_bytes::<Meta>(&buf);
+
+        let page_size = meta.pg_size.get();
+
+        if page_size < MIN_PAGE_SIZE || page_size > MAX_PAGE_SIZE || page_size % MIN_PAGE_SIZE != 0
+        {
+            bail!("probe found invalid page size")
+        }
 
         Ok(ProbeMetadata {
             page_size: meta.pg_size.get(),
@@ -226,16 +204,20 @@ fn init_path(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(new_name))
 }
 
-pub fn fsync_parent_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+pub fn sync_parent_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let parent = path
         .as_ref()
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
+    sync_dir(parent)
+}
+
+pub fn sync_dir<P: AsRef<Path>>(dir: P) -> io::Result<()> {
     #[cfg(unix)]
     {
-        File::open(parent)?.sync_all()
+        File::open(dir)?.sync_all()
     }
 
     #[cfg(windows)]
@@ -246,13 +228,13 @@ pub fn fsync_parent_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
         std::fs::OpenOptions::new()
             .write(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(parent)?
+            .open(dir)?
             .sync_all()
     }
 
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = parent;
+        let _ = dir;
         Ok(())
     }
 }

@@ -19,12 +19,6 @@ use crate::{
     visit::{PageVisitData, visit_pages_btree_root},
 };
 
-// TODO: remove
-enum UpsertSplitResult<B: BlockIo> {
-    Single(FluxBuf<B>),
-    Split(u64, Box<[u8]>, u64),
-}
-
 enum PrevUpsertSplitResult {
     Single(PgIdx),
     Split(PgIdx, Box<[u8]>, PgIdx),

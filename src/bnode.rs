@@ -304,8 +304,6 @@ pub(crate) fn insert_at_inner(buf: &mut [u8], idx: InPgIdx, left: PgIdx, key: &[
 }
 
 pub(crate) fn remove_at_inner(buf: &mut [u8], idx: InPgIdx) {
-    // TODO: this is not implemented right
-
     let header = buf.header_mut();
 
     if header.len.get() == 0 {
