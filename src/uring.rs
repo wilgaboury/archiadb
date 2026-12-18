@@ -1139,11 +1139,10 @@ mod tests {
     fn test_buf() -> Result<()> {
         let tmp = TmpDir::new(function_name!())?;
         let file = Arc::new(tmp.file()?);
-        let meta = tmp.meta()?;
-
+        let page_size = file.probe_metadata()?.page_size;
         let fio = BlockIoUring::builder()
             .file(file)
-            .page_size(meta.page_size())
+            .page_size(page_size)
             .sq(2)
             .cq(4)
             .page_buf_pool(2)
@@ -1193,11 +1192,10 @@ mod tests {
     async fn test_single_read_page_dynamic() -> Result<()> {
         let tmp = TmpDir::new(function_name!())?;
         let file = Arc::new(tmp.file()?);
-        let meta = tmp.meta()?;
-
+        let page_size = file.probe_metadata()?.page_size;
         let fio = BlockIoUring::builder()
             .file(file.clone())
-            .page_size(meta.page_size())
+            .page_size(page_size)
             .sq(2)
             .cq(4)
             .page_buf_pool(0)

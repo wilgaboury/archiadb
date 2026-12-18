@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
-    bio::BlockIo,
+    bio::{BlockIo, PageReadResultExt},
     const_assert,
+    file::DbFile,
+    replicate::Replicas,
     uint::{InPgIdxDisk, PgIdx, PgIdxDisk, U16, U64, U128},
-    uring::{MAX_PAGE_SIZE, MIN_PAGE_SIZE, choose_page_size},
+    uring::{MAX_PAGE_SIZE, MIN_PAGE_SIZE},
     util::{
         Checksum, from_bytes, from_bytes_mut, meta_header_version, order_front_back,
         update_checksum,
@@ -52,6 +54,7 @@ pub(crate) struct Meta {
     pub(crate) fmt_ver: FmtVerDisk,
     pub(crate) pg_size: InPgIdxDisk,
     pub(crate) replicas: u8,
+    pub(crate) stripe: PgIdxDisk,
     pub(crate) root1: PgIdxDisk,
     pub(crate) root2: PgIdxDisk,
 
@@ -68,11 +71,12 @@ pub(crate) struct Meta {
 const_assert!(size_of::<Meta>() + size_of::<Checksum>() < MIN_PAGE_SIZE as usize);
 
 impl Meta {
-    pub(crate) fn init(&mut self, page_size: u64) {
+    pub(crate) fn init(&mut self, page_size: u64, replicas: Replicas, stripe: PgIdx) {
         self.magic.set(MAGIC);
         self.fmt_ver.set(CUR_FMT_VER as u64);
         self.pg_size.set(page_size);
-        self.replicas = 0;
+        self.replicas = replicas as u8;
+        self.stripe.set(stripe);
         self.root1.set(NUM_HEADER_PAGES);
         self.root2.set(NUM_HEADER_PAGES + 1);
 
@@ -157,49 +161,51 @@ struct Inner {
 }
 
 impl MetaHandler {
-    pub fn from_file(file: &File) -> Result<Self> {
-        let (is_first, front, back) = if file.metadata()?.len() == 0 {
-            let page_size = choose_page_size(file)?;
-            let mut front = Self::create_buf(page_size);
-            let mut back = Self::create_buf(page_size);
-            update_checksum(&mut front);
-            file.write_at(&front, 0)?;
-            update_checksum(&mut back);
-            file.write_at(&back, page_size as u64)?;
-            (true, front, back)
-        } else {
-            let page_size = Self::read_page_size(&file)?;
-            let buf1 = Self::read_buf(&file, page_size, 0)?;
-            let buf2 = Self::read_buf(&file, page_size, page_size)?;
-            let (is_first, front, _, mut back) =
-                order_front_back(true, buf1, false, buf2, meta_header_version)?;
-            back.copy_from_slice(&front);
+    pub(crate) fn from_file(file: &DbFile) -> Result<Self> {
+        let page_size = file.probe_metadata()?.page_size;
 
-            if from_bytes::<Meta>(&front).magic() != MAGIC {
-                return Err(anyhow!(
-                    "file is not an archia db file or magic number is corrupted",
-                ));
-            }
+        let mut buf1 = vec![0u8; page_size as usize].into_boxed_slice();
+        file.read_at(0, &mut buf1)?;
+        let mut buf2 = vec![0u8; page_size as usize].into_boxed_slice();
+        file.read_at(page_size, &mut buf2)?;
 
-            (is_first, front, back)
-        };
-
-        Ok(Self::from_bufs(front, back, is_first))
+        Self::from_bufs(buf1, buf2)
     }
 
-    #[cfg(test)]
     pub(crate) async fn from_bio<B: BlockIo>(bio: &B) -> Result<Self> {
-        use crate::bio::PageReadResultExt;
+        let buf1 = bio
+            .read(0)
+            .await
+            .unchecked()?
+            .as_ref()
+            .to_vec()
+            .into_boxed_slice();
+        let buf2 = bio
+            .read(1)
+            .await
+            .unchecked()?
+            .as_ref()
+            .to_vec()
+            .into_boxed_slice();
 
-        let front = Box::from(bio.read(0).await.checked()?.as_ref());
-        let back = Box::from(bio.read(1).await.checked()?.as_ref());
-        Ok(Self::from_bufs(front, back, true))
+        Self::from_bufs(buf1, buf2)
     }
 
-    pub(crate) fn from_bufs(front: Box<[u8]>, back: Box<[u8]>, is_first: bool) -> Self {
+    pub(crate) fn from_bufs(buf1: Box<[u8]>, buf2: Box<[u8]>) -> Result<Self> {
+        let (is_first, front, _, mut back) =
+            order_front_back(true, buf1, false, buf2, meta_header_version)?;
+
+        if from_bytes::<MagicTypeDisk>(&front).get() != MAGIC {
+            return Err(anyhow!(
+                "file is not an archia db file or magic number is corrupted",
+            ));
+        }
+
+        back.copy_from_slice(&front);
+
         let meta = from_bytes::<Meta>(&front);
 
-        Self {
+        Ok(Self {
             fmt_ver: meta.fmt_ver(),
             pg_size: meta.pg_size(),
             root1: meta.root1(),
@@ -211,7 +217,7 @@ impl MetaHandler {
                 front,
                 back,
             }),
-        }
+        })
     }
 
     pub(crate) fn fmt_ver(&self) -> FmtVer {
@@ -336,12 +342,6 @@ impl MetaHandler {
         }
         Ok(buf.into())
     }
-
-    fn create_buf(page_size: PgIdx) -> Box<[u8]> {
-        let mut buf = vec![0u8; page_size as usize].into_boxed_slice();
-        from_bytes_mut::<Meta>(&mut buf).init(page_size);
-        buf
-    }
 }
 
 #[coverage(off)]
@@ -355,6 +355,7 @@ mod tests {
 
     use crate::bio::BlockIo;
     use crate::meta::{CUR_FMT_VER, MAGIC, Meta};
+    use crate::replicate::Replicas;
     use crate::test::TmpDir;
     use crate::util::{from_bytes, from_bytes_mut, update_checksum};
 
@@ -450,11 +451,11 @@ mod tests {
 
         let temp_dir = TmpDir::new(function_name!())?;
         let loc = "meta.db";
-        let file = temp_dir.file_raw_at(loc)?;
         let page_size = {
             let meta_hand = temp_dir.meta_at(loc)?;
             meta_hand.pg_size
         };
+        let file = temp_dir.file_raw_at(loc)?;
 
         corrupt_page(&file, page_size, 0)?;
         corrupt_page(&file, page_size, 1)?;
@@ -481,7 +482,7 @@ mod tests {
         let mut buf = vec![0u8; page_size as usize];
         {
             let meta = from_bytes_mut::<Meta>(&mut buf);
-            meta.init(page_size);
+            meta.init(page_size, Replicas::ONE, 1);
             meta.set_version(meta.version() + 1);
         }
         update_checksum(&mut buf);

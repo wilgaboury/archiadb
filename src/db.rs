@@ -1,17 +1,15 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Ok, Result, anyhow, bail};
-use bon::bon;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
-    bio::{BlockIo, BlockIoDefault, BlockIoRapidHash},
+    bio::BlockIo,
     bll,
     bnode::{BNodeRootHeader, LeafValue},
     btree::{self, BTreeGetResult},
     defer::{Defer, DeferGuard},
-    file::{DbFile, OpenOption},
     flux::{Flux, FluxBufMut},
     galloc::{Galloc, galloc_recover},
     karc::Karc,
@@ -22,7 +20,6 @@ use crate::{
     meta::MetaHandler,
     trie::KeyTrie,
     uint::PgIdx,
-    uring::{BlockIoUring, DEFAULT_CQ_SIZE, DEFAULT_SQ_SIZE},
     util::{
         FrontBack, LockVec, collect_intermediary_decendants, from_bytes, from_bytes_mut, lca,
         read_root_w_retry,
@@ -46,7 +43,6 @@ pub struct Db<B: BlockIo> {
 
 #[derive(Debug)]
 pub(crate) struct DbInner<B: BlockIo> {
-    pub(crate) file: Arc<DbFile>,
     pub(crate) meta: MetaHandler,
     pub(crate) bio: B,
     pub(crate) galloc: Galloc,
@@ -55,26 +51,9 @@ pub(crate) struct DbInner<B: BlockIo> {
     pub(crate) write_locks: Karc<KeyPathBuf, Mutex<()>>,
 }
 
-#[bon]
-impl Db<BlockIoDefault> {
-    #[builder]
-    pub async fn new<P: AsRef<Path>>(
-        path: P,
-        #[builder(default = DEFAULT_SQ_SIZE)] sq: usize,
-        #[builder(default = DEFAULT_CQ_SIZE)] cq: usize,
-        page_buf_pool: Option<usize>,
-        generic_op_state_pool: Option<usize>,
-    ) -> Result<Self> {
-        let file = Arc::new(DbFile::open(path, OpenOption::OpenOrCreate)?);
-        let meta = MetaHandler::from_file(&file.file())?;
-        let bio = BlockIoRapidHash::new(BlockIoUring::new(
-            file.clone(),
-            meta.page_size(),
-            sq,
-            cq,
-            page_buf_pool,
-            generic_op_state_pool,
-        )?);
+impl<B: BlockIo> Db<B> {
+    pub async fn new(bio: B) -> Result<Self> {
+        let meta = MetaHandler::from_bio(&bio).await?;
 
         galloc_recover(&meta, &bio).await?;
 
@@ -84,7 +63,6 @@ impl Db<BlockIoDefault> {
 
         Ok(Self {
             inner: Arc::new(DbInner {
-                file,
                 meta,
                 bio,
                 galloc: Galloc::new(),
@@ -99,7 +77,7 @@ impl Db<BlockIoDefault> {
         self.inner.meta.page_size() as usize
     }
 
-    pub fn txn(&self) -> TxnBuilder<'_, BlockIoDefault> {
+    pub fn txn(&self) -> TxnBuilder<'_, B> {
         TxnBuilder {
             db: &self.inner,
             ops: KeyTrie::new(),

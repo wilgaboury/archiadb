@@ -62,6 +62,10 @@ impl U40 {
         self.0
             .copy_from_slice(&value.to_le_bytes()[..size_of::<Self>()]);
     }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
 }
 
 #[repr(C, packed)]

@@ -15,11 +15,12 @@ use crate::{
     bnode::BNodeRootHeader,
     db::{Db, TxnMutRootLalloc},
     defer::{Defer, DeferGuard},
-    file::{DbFile, OpenOption},
+    file::{CreateOptions, DbFile, OpenOption},
     flux::Flux,
     galloc::Galloc,
     lalloc::{Arena, LallocCtx, write_fl_and_reset},
     meta::{Meta, MetaHandler},
+    replicate::Replicas,
     uint::PgIdx,
     uring::BlockIoUring,
     util::{FrontBack, from_bytes, from_bytes_mut, meta_header_version, order_front_back},
@@ -84,13 +85,7 @@ impl TmpDir {
     }
 
     pub async fn db_at<P: AsRef<Path>>(&self, path: P) -> Result<Db<BlockIoDefault>> {
-        Db::builder()
-            .path(self.path(path))
-            .sq(2)
-            .cq(4)
-            .page_buf_pool(2)
-            .build()
-            .await
+        Db::new(self.fio_at(path)?).await
     }
 
     pub fn file(&self) -> Result<DbFile> {
@@ -98,7 +93,10 @@ impl TmpDir {
     }
 
     pub fn file_at<P: AsRef<Path>>(&self, path: P) -> Result<DbFile> {
-        DbFile::open(self.path.join(path.as_ref()), OpenOption::OpenOrCreate)
+        DbFile::open(
+            self.path.join(path.as_ref()),
+            OpenOption::OpenOrCreate(CreateOptions::default()),
+        )
     }
 
     pub fn file_raw(&self) -> Result<File> {
@@ -118,8 +116,7 @@ impl TmpDir {
     }
 
     pub fn meta_at<P: AsRef<Path>>(&self, path: P) -> Result<MetaHandler> {
-        let file = self.file_raw_at(path)?;
-        MetaHandler::from_file(&file)
+        MetaHandler::from_file(&self.file_at(path)?)
     }
 
     pub fn fio(&self) -> Result<BlockIoDefault> {
@@ -128,11 +125,11 @@ impl TmpDir {
 
     pub fn fio_at<P: AsRef<Path>>(&self, path: P) -> Result<BlockIoDefault> {
         let file = self.file_at(path)?;
-        let meta = MetaHandler::from_file(file.file())?;
+        let meta = file.probe_metadata()?;
         Ok(BlockIoRapidHash::new(
             BlockIoUring::builder()
                 .file(Arc::new(file))
-                .page_size(meta.page_size())
+                .page_size(meta.page_size)
                 .sq(2)
                 .cq(4)
                 .page_buf_pool(2)
@@ -149,7 +146,7 @@ impl TmpDir {
         path: P,
     ) -> Result<(BlockIoDefault, MetaHandler)> {
         let file = self.file_at(path)?;
-        let meta = MetaHandler::from_file(file.file())?;
+        let meta = MetaHandler::from_file(&file)?;
         Ok((
             BlockIoRapidHash::new(
                 BlockIoUring::builder()
@@ -206,13 +203,13 @@ pub(crate) async fn init_basic_mem_db<'a, B: BlockIo>(
     {
         let mut buf1 = bio.buf();
         let meta1 = from_bytes_mut::<Meta>(buf1.as_mut());
-        meta1.init(bio.page_size());
+        meta1.init(bio.page_size(), Replicas::ONE, 1);
         meta1.len.set(4 + len);
         bio.write(0, buf1).await?;
 
         let mut buf2 = bio.buf();
         let meta2 = from_bytes_mut::<Meta>(buf2.as_mut());
-        meta2.init(bio.page_size());
+        meta2.init(bio.page_size(), Replicas::ONE, 1);
         meta2.len.set(4 + len);
         bio.write(1, buf2).await?;
     }

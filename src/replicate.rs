@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use arrayvec::ArrayVec;
 
 use crate::{
-    bio::{BlockIo, PageReadError, PageReadResult, WriteOptions},
+    bio::{BlockIo, PageReadError, PageReadResult, PageReadResultExt, WriteOptions},
     uint::{InPgIdx, PgIdx},
     util::{ceil_div, corrupt_checksum, update_checksum},
 };
@@ -17,8 +17,8 @@ const MAX_REPLICATIONS: usize = 4;
 const MAX_REPLICATIONS_MIN_ONE: usize = MAX_REPLICATIONS - 1;
 
 #[repr(u8)]
-#[derive(Clone, Copy)]
-pub(crate) enum Replicas {
+#[derive(Clone, Copy, Debug)]
+pub enum Replicas {
     ONE = 1,
     TWO,
     THREE,
@@ -34,7 +34,7 @@ impl TryFrom<u8> for Replicas {
             2 => Replicas::TWO,
             3 => Replicas::THREE,
             4 => Replicas::FOUR,
-            _ => bail!("could not match"),
+            _ => bail!("could not match, {}", value),
         })
     }
 }
@@ -56,10 +56,7 @@ impl<B: BlockIo> BlockIoReplicateIntern<B> {
     }
 
     fn map_idx(&self, pg_idx: PgIdx, replica_idx: u64) -> PgIdx {
-        debug_assert!(replica_idx < self.replicas as u64);
-        let group = pg_idx / self.stripe;
-        let offset = pg_idx % self.stripe;
-        (group * self.replicas as u64 + replica_idx as u64) * self.stripe + offset
+        logical_to_physical_intern(pg_idx, replica_idx, self.replicas as u64, self.stripe)
     }
 }
 
@@ -75,6 +72,10 @@ impl<B: BlockIo> BlockIo for BlockIoReplicateIntern<B> {
     }
 
     async fn read(&self, pg_idx: PgIdx) -> PageReadResult<Self::Buf> {
+        if self.replicas as usize == 1 {
+            return self.inner.read(pg_idx).await;
+        }
+
         let mut bufs: ArrayVec<Self::Buf, MAX_REPLICATIONS> = ArrayVec::new();
         let good_buf;
         loop {
@@ -128,7 +129,11 @@ impl<B: BlockIo> BlockIo for BlockIoReplicateIntern<B> {
         buf: Self::Buf,
         options: &WriteOptions,
     ) -> Result<()> {
-        if options.overwrite && self.replicas as usize > 0 {
+        if self.replicas as usize == 1 {
+            return self.inner.write_with_options(pg_idx, buf, options).await;
+        }
+
+        if options.overwrite {
             // it is impossible to keep correctness without clearing current contents
 
             let mut options = options.clone();
@@ -136,14 +141,15 @@ impl<B: BlockIo> BlockIo for BlockIoReplicateIntern<B> {
             {
                 let mut futs: ArrayVec<_, MAX_REPLICATIONS> = ArrayVec::new();
                 for i in 0..self.replicas as PgIdx {
-                    let mut buf = self.inner.buf();
-                    clear_corrupt_buf(buf.as_mut());
+                    // TODO: parallelize reads
+                    let idx = self.map_idx(pg_idx, i);
 
-                    futs.push(self.inner.write_with_options(
-                        self.map_idx(pg_idx, i),
-                        buf,
-                        &options,
-                    ));
+                    // read is important here because clearing the first meta buf could cause a failure to do open file probe
+                    let mut buf = self.inner.read(idx).await.unchecked()?;
+                    update_checksum(buf.as_mut());
+                    corrupt_checksum(buf.as_mut());
+
+                    futs.push(self.inner.write_with_options(idx, buf, &options));
                 }
                 while let Some(fut) = futs.pop() {
                     fut.await?;
@@ -245,10 +251,12 @@ impl<B: BlockIo> BlockIo for BlockIoReplicateExtern<B> {
         options: &WriteOptions,
     ) -> Result<()> {
         if options.overwrite {
-            let mut b1 = self.first.buf();
-            let mut b2 = self.second.buf();
-            clear_corrupt_buf(b1.as_mut());
-            clear_corrupt_buf(b2.as_mut());
+            let mut b1 = self.first.read(pg_idx).await.unchecked()?;
+            let mut b2 = self.second.read(pg_idx).await.unchecked()?;
+            update_checksum(b1.as_mut());
+            corrupt_checksum(b1.as_mut());
+            update_checksum(b2.as_mut());
+            corrupt_checksum(b2.as_mut());
 
             let mut options = options.clone();
             options.update_checksum = false;
@@ -305,6 +313,18 @@ fn join_results<R, E>(tup: (Result<R, E>, Result<R, E>)) -> Result<R, E> {
         (Err(e), _) => Err(e),
         (_, Err(e)) => Err(e),
     }
+}
+
+pub(crate) fn logical_to_physical_intern(
+    pg_idx: PgIdx,
+    replica_idx: u64,
+    replicas: u64,
+    stripe: u64,
+) -> PgIdx {
+    debug_assert!(replica_idx < replicas);
+    let group = pg_idx / stripe;
+    let offset = pg_idx % stripe;
+    (group * replicas as u64 + replica_idx as u64) * stripe + offset
 }
 
 #[coverage(off)]
