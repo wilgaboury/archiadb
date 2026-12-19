@@ -18,7 +18,7 @@ use crate::{
     lalloc::{Lalloc, LallocCtx},
     lock::{Lock, LockGuard, LockType},
     meta::MetaHandler,
-    trie::KeyTrie,
+    trie::{KeyTrie, KeyTrieNode},
     uint::PgIdx,
     util::{
         FrontBack, LockVec, collect_intermediary_decendants, from_bytes, from_bytes_mut, lca,
@@ -375,6 +375,8 @@ impl<'a, B: BlockIo> Txn<'a, B> {
     }
 
     pub async fn write(&mut self, path: &KeyPath, _value: WriteValue<'_>) -> Result<()> {
+        // TODO: this function sucks so badly, it make me want to die
+
         self.ops
             .validate_write(path)
             .context("write validation failed")?;
@@ -385,89 +387,96 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             bail!("path is empty")
         }
 
-        // let mut key_iter = path.as_ref().into_iter().peekable();
-        // let mut path_buf = KeyPathBuf::new();
-        // let mut i: usize = 0;
+        // while not write and not exist, cache - shortcut can just traverse all cached
+        // until last and not exist, write node, track lalloc
+        // last node place, if btree insert new node
 
-        // let txn_root = match self.roots.root.as_mut() {
-        //     Some(cur_mem_root) => {
-        //         let mut mem_root: &mut _ = cur_mem_root;
-        //         while i < len - 1 {
-        //             let key = *key_iter.peek().unwrap();
+        let mut has_seen_write = false; // guh, this is kind of a duplicate on lalloc Option
+        let mut key_iter = path.as_ref().into_iter().peekable();
+        let mut path_buf = KeyPathBuf::new();
+        let mut i: usize = 0;
+        let mut lalloc: Option<&mut TxnMutRootLalloc> = None;
 
-        //             mem_root = match mem_root.children.get_mut(key) {
-        //                 Some(next) => next,
-        //                 None => break,
-        //             };
+        let (mut trie_val, mut trie_children) = match self.roots.root.as_mut() {
+            Some(cur_mem_root) => (&mut cur_mem_root.value, &mut cur_mem_root.children),
+            None => {
+                let (front, buf, back, _) = read_root_w_retry(
+                    self.db,
+                    &path_buf,
+                    self.db.meta.root1(),
+                    self.db.meta.root2(),
+                    Duration::from_millis(0),
+                )
+                .await?;
 
-        //             key_iter.next();
-        //             path_buf.push(key);
-        //             i += 1;
-        //         }
-        //         mem_root
-        //     }
-        //     None => {
-        //         let (front, buf, back, _) = read_root_w_retry(
-        //             self.db,
-        //             &path_buf,
-        //             self.db.meta.root1(),
-        //             self.db.meta.root2(),
-        //             Duration::from_millis(0),
-        //         )
-        //         .await?;
+                self.roots.root = Some(KeyTrieNode::new(
+                    match self.ops.root.as_ref().unwrap().value() {
+                        LockType::Read | LockType::ReadChildWrite | LockType::ReadRecursive => {
+                            TxnRoot::Cache(TxnCacheRoot { buf })
+                        }
+                        LockType::Write => {
+                            let lalloc = Lalloc::from(buf.as_ref());
+                            let lalloc = TxnMutRootLalloc {
+                                fb: FrontBack::new(front, back),
+                                buf: buf.as_ref().to_vec().into_boxed_slice(),
+                                lalloc,
+                            };
+                            TxnRoot::Mut(TxnMutRoot { buf, lalloc })
+                        }
+                    },
+                ));
 
-        //         self.roots.root = Some(KeyTrieNode::new(
-        //             match self.ops.root.as_ref().unwrap().value() {
-        //                 LockType::Read | LockType::ReadChildWrite | LockType::ReadRecursive => {
-        //                     TxnRoot::Cache(TxnCacheRoot { buf })
-        //                 }
-        //                 LockType::Write => {
-        //                     let lalloc = Lalloc::from(buf.as_ref());
-        //                     let lalloc = TxnMutRootLalloc {
-        //                         fb: FrontBack::new(front, back),
-        //                         buf: buf.as_ref().to_vec().into_boxed_slice(),
-        //                         lalloc,
-        //                     };
-        //                     TxnRoot::Mut(TxnMutRoot { buf, lalloc })
-        //                 }
-        //             },
-        //         ));
+                let root = self.roots.root.as_mut().unwrap();
+                (&mut root.value, &mut root.children)
+            }
+        };
 
-        //         self.roots.root.as_mut().unwrap()
-        //     }
-        // };
+        while i < len - 1 {
+            let key = key_iter.next().unwrap();
+            path_buf.push(key);
+            i += 1;
 
-        ////// above was working on
+            if trie_children.contains_key(key) {
+                let next = trie_children.get_mut(key).unwrap();
+                lalloc = match trie_val {
+                    TxnRoot::Cache(_) | TxnRoot::New(_) => None,
+                    TxnRoot::Mut(txn_mut_root) => Some(&mut txn_mut_root.lalloc),
+                };
+                trie_val = &mut next.value;
+                trie_children = &mut next.children;
 
-        // while i < len - 1 {
-        //     let key = key_iter.next().unwrap();
-        //     path_buf.push(key);
-        //     i += 1;
+                break;
+            } else {
+                let mut ret: Option<BTreeGetResult> = None;
+                btree::get(key, trie_val.as_ref(), &self.flux, &mut ret).await?;
 
-        //     let mut ret: Option<BTreeGetResult> = None;
-        //     btree::get(key, root, &self.flux, &mut ret).await?;
+                match ret {
+                    Some(BTreeGetResult::BTree { pg_idx_1, pg_idx_2 }) => {
+                        let (_, buf, _, _) = read_root_w_retry(
+                            self.db,
+                            &path_buf,
+                            pg_idx_1,
+                            pg_idx_2,
+                            Duration::from_millis(0),
+                        )
+                        .await?;
 
-        //     match ret {
-        //         Some(BTreeGetResult::BTree { pg_idx_1, pg_idx_2 }) => {
-        //             let (_, buf, _, _) = read_root_w_retry(
-        //                 self.db,
-        //                 &path_buf,
-        //                 pg_idx_1,
-        //                 pg_idx_2,
-        //                 Duration::from_millis(0),
-        //             )
-        //             .await?;
-        //             root_buf = buf;
-        //             root = root_buf.as_ref();
-        //         }
-        //         _ => return Ok(None),
-        //     }
-        // }
+                        // TODO: finish
 
-        // let key = key_iter.next().unwrap();
-        // let mut ret: Option<BTreeGetResult> = None;
+                        // trie_children.insert(key, KeyTrieNo)
+                    }
+                    _ => bail!("expected further traversal"),
+                }
+            }
+        }
+
+        // TODO: finish write last loc
 
         bail!("write failed, key path does not exist in btree")
+    }
+
+    pub async fn delete(&self, path: impl AsRef<KeyPath>) -> Result<()> {
+        todo!()
     }
 
     pub async fn scan(
