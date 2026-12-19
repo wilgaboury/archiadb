@@ -423,7 +423,7 @@ where
     }
 }
 
-async fn upsert<'a, 'b, B: BlockIo>(
+pub(crate) async fn upsert<'a, 'b, B: BlockIo>(
     key: &[u8],
     value: LeafValue<'_>,
     root: &mut [u8],
@@ -733,7 +733,7 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
     Ok(())
 }
 
-async fn delete<'a, 'b, B: BlockIo>(
+pub(crate) async fn delete<'a, 'b, B: BlockIo>(
     key: &[u8],
     root: &mut [u8],
     txn_roots: &mut KeyTrieNodeChildren<TxnRoot<B>>,
