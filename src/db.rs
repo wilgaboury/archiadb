@@ -375,7 +375,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
     }
 
     pub async fn write(&mut self, path: &KeyPath, _value: WriteValue<'_>) -> Result<()> {
-        // TODO: this function sucks so badly, it make me want to die
+        // TODO: this function sucks so badly, it makes me want to die
 
         self.ops
             .validate_write(path)
@@ -391,7 +391,6 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         // until last and not exist, write node, track lalloc
         // last node place, if btree insert new node
 
-        let mut has_seen_write = false; // guh, this is kind of a duplicate on lalloc Option
         let mut key_iter = path.as_ref().into_iter().peekable();
         let mut path_buf = KeyPathBuf::new();
         let mut i: usize = 0;
@@ -461,7 +460,16 @@ impl<'a, B: BlockIo> Txn<'a, B> {
                         )
                         .await?;
 
-                        // TODO: finish
+                        if lalloc.is_some() || {
+                            matches!(
+                                self.ops.get(path_buf).map(|n| n.value),
+                                Some(LockType::Write)
+                            )
+                        } {
+                            // TODO: set mut
+                        } else {
+                            // TODO: set cache
+                        }
 
                         // trie_children.insert(key, KeyTrieNo)
                     }
