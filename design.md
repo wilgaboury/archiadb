@@ -1,4 +1,4 @@
-# Design Doc (WIP)
+# Design Doc
 
 ## Introduction
 
@@ -102,6 +102,17 @@ The default implementation on Linux uses io_uring. In order to stay agnostic of 
 One notable optimization is that sync function calls, which are translated to a fsync requests, are temporally batched such that there is only ever one inflight fsync at any given time. This means that code throughout the database and across parallel tasks execution can liberally call sync without its latency ever being much higher than a stand alone fsync call.
 
 Another optimization is use of DMA and pools for zero-copy buffers. BIO registers a fixed number of DMA buffers with io_uring on initialization. A portion of these buffers, equal to the size of the completion queue, are reserved for heap buffer copying, and the rest are used as a zero-copy pool. Page buffers are needed whenever client code requests one for use in a write request or when the background thread needs one for returning read results. First, BIO attempts to hand out what is effectively a pointer to a buffer in the zero-copy pool. However, because client code can hold onto these buffers for indeterminate amounts of time, BIO will fallback to a regular heap allocated buffer when none are available. These heap buffers then have their contents copied into/out of the reserved buffer range. This system ensures that the kernel is always operating on a fixed set of registered buffers, uses zero-copy when possible, and also never blocks CPU-bound work.
+
+### Page Replication and Repair
+
+Many modern file systems provide replication, corruption detection, and repair capabilities; however, these features are not guaranteed on every system or storage setup. Historically, it has been more common for file systems to protect only their metadata while leaving file content protection entirely in the hands of user applications. Some modern systems like XFS, still opt to make this tradeoff for performance purposes, which makes it a popular choice for hosting databases.
+
+ArchiaDB could hardly call itself modern if it did not provide some of these capabilities. Replication is optional, and it comes in two flavors to suit different use cases: single file and multi file.
+
+#### Single File
+
+![path-copying](./files/replication.svg)
+*single file page layout with replication of 2 and striping of 3*
 
 ## Page Allocation
 
