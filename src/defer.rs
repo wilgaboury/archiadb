@@ -71,7 +71,7 @@ impl<'a> DeferGuard<'a> {
         }
 
         let mut inner = self.defer.inner.lock();
-        // Add pages to last transaction, since we can garuntee there will be no references to freed pages after it finishes
+        // Add pages to most recent transaction, since we can garuntee there will be no references to freed pages after it finishes
         let last = inner.to_free.iter_mut().next_back();
         match last {
             Some((_, to_free)) => to_free.append(&mut self.freed),

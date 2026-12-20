@@ -174,6 +174,7 @@ pub(crate) struct TxnMutRootLalloc {
     pub(crate) fb: FrontBack,
     pub(crate) buf: Box<[u8]>,
     pub(crate) lalloc: Lalloc,
+    pub(crate) dirty: bool,
 }
 
 pub(crate) struct TxnNewRoot<B: BlockIo> {
@@ -202,6 +203,7 @@ impl TxnMutRootLalloc {
             fb,
             buf,
             lalloc: Lalloc::new(arena),
+            dirty: false,
         }
     }
 }
@@ -419,6 +421,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
                                 fb: FrontBack::new(front, back),
                                 buf: buf.as_ref().to_vec().into_boxed_slice(),
                                 lalloc,
+                                dirty: false,
                             };
                             TxnRoot::Mut(TxnMutRoot { buf, lalloc })
                         }
@@ -461,6 +464,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
                                 fb: FrontBack::new(front_idx, back_idx),
                                 buf: buf.as_ref().to_vec().into_boxed_slice(),
                                 lalloc,
+                                dirty: false,
                             };
                             trie_children.insert(
                                 key.to_vec().into_boxed_slice(),
@@ -496,6 +500,8 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             TxnRoot::New(txn_new_root) => (txn_new_root.buf.as_mut(), lalloc.unwrap()),
         };
 
+        lalloc.dirty = true;
+
         btree::upsert(
             key,
             value.to_upsert(),
@@ -530,26 +536,32 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         std::iter::empty()
     }
 
-    // TODO: significant work idea, batch all write futures from btree operations and allocations
-    // at once into a batch. That way each commit would be
-    // 1. submit batch of all writes
-    // 2. fsync
-    // 3. swap buf root
-    // 4. fysnc
     pub async fn commit(&mut self) -> Result<()> {
-        let keys = self.roots.dfs_iter().map(|(k, _v)| k).collect::<Vec<_>>();
-
-        let lca = lca(keys.iter().map(|k| k.as_ref()));
-
-        // TODO: update intermediary roots in btrees (make sure they are in flux)
+        let dirty_keys = self
+            .roots
+            .dfs_iter()
+            .filter_map(|(k, v)| match v {
+                TxnRoot::Cache(_) => None,
+                TxnRoot::Mut(txn_mut_root) => {
+                    if txn_mut_root.lalloc.dirty {
+                        Some(k)
+                    } else {
+                        None
+                    }
+                }
+                TxnRoot::New(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let dirty_lca = lca(dirty_keys.iter().map(|k| k.as_ref()));
 
         self.flux.flush_and_clear().await?;
         self.db.bio.sync().await?;
 
-        let mut wlock_keys =
-            collect_intermediary_decendants(lca.as_ref(), keys.iter().map(|k| k.as_ref()));
+        let mut wlock_keys = collect_intermediary_decendants(
+            dirty_lca.as_ref(),
+            dirty_keys.iter().map(|k| k.as_ref()),
+        );
         wlock_keys.reverse(); // aquired in bottom-up order
-
         let wlocks: Vec<_> = wlock_keys
             .into_iter()
             .map(|k| self.db.write_locks.get(k))
@@ -559,23 +571,17 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             wgaurds.0.push(wlock.lock().await);
         }
 
-        // TODO: implement btree root writes
+        let _lca = self.roots.get(&dirty_lca).unwrap();
 
-        // free page in-mem bookkeeping
+        self.upsert_dirty_to_lca().await?;
+
         self.defer_guard.flush();
 
         Ok(())
     }
 
-    async fn upsert_dirty_entries_to_lca(&mut self, _lca: &KeyPath) -> Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a, B: BlockIo> Drop for Txn<'a, B> {
-    fn drop(&mut self) {
-        // no-op
-        // TODO: idk, does anything rly need to be done here
+    async fn upsert_dirty_to_lca(&mut self) -> Result<()> {
+        todo!()
     }
 }
 
