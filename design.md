@@ -103,16 +103,24 @@ One notable optimization is that sync function calls, which are translated to a 
 
 Another optimization is use of DMA and pools for zero-copy buffers. BIO registers a fixed number of DMA buffers with io_uring on initialization. A portion of these buffers, equal to the size of the completion queue, are reserved for heap buffer copying, and the rest are used as a zero-copy pool. Page buffers are needed whenever client code requests one for use in a write request or when the background thread needs one for returning read results. First, BIO attempts to hand out what is effectively a pointer to a buffer in the zero-copy pool. However, because client code can hold onto these buffers for indeterminate amounts of time, BIO will fallback to a regular heap allocated buffer when none are available. These heap buffers then have their contents copied into/out of the reserved buffer range. This system ensures that the kernel is always operating on a fixed set of registered buffers, uses zero-copy when possible, and also never blocks CPU-bound work.
 
+
 ### Page Replication and Repair
 
-Many modern file systems provide replication, corruption detection, and repair capabilities; however, these features are not guaranteed on every system or storage setup. Historically, it has been more common for file systems to protect only their metadata while leaving file content protection entirely in the hands of user applications. Some modern systems like XFS, still opt to make this tradeoff for performance purposes, which makes it a popular choice for hosting databases.
+Many modern file systems provide replication, corruption detection, and repair capabilities; however, these features are not guaranteed on every system or storage setup. Historically, it has been more common for file systems to protect only their metadata while leaving file content protection entirely in the hands of user applications. Some modern systems like XFS, still opt to make this tradeoff for performance purposes, which make it a popular choice for hosting databases.
 
-ArchiaDB could hardly call itself modern if it did not provide some of these capabilities. Replication is optional, and it comes in two flavors to suit different use cases: single file and multi file.
+ArchiaDB could hardly call itself modern if it did not provide some of these capabilities. Because every page is checksummed, corruption detection is already baked in; replication and repair comes in two flavors, single and multi file. This document just covers single file because it is more interesting and useful.
 
-#### Single File
+<figure>
+    <img src="./files/replication.svg" alt="replication" width="100%">
+    <figcaption>single file page layout with replication of 2 and striping of 3</figcaption>
+</figure>
 
-![path-copying](./files/replication.svg)
-*single file page layout with replication of 2 and striping of 3*
+The logic for single-file replication is encapsulated inside a page IO proxy layer. The "business logic" for B-trees, transactions, page allocation etc. largely interacts with the replicating page IO as if it were working with unreplicated block storage. On database initialization, two parameters must be specified: the number of times each block is replicated and the distance between them, called the stripe length or striping. Blocks are then laid out using the scheme shown in the figure above.
+
+When reading a given page, the the database iterates over the blocks and finds the first one with a valid checksum. Before returning it will then go backwards and attempt to repair any pages it read that had an issue. ArchiaDB provides a hook that will be called if it detects persistent errors on a given page, as it likely indicates an issue that requires manual remediation.
+
+Tearing means that when a write is applied, it may only update some of the replicas, leaving the rest with stale data. This is not much of a concern in most cases because Archia is doing almost entirely COW operations. B-Tree contents are never made reachable until after an fsync, at which point it is guaranteed by the device that each page in a replica set has been written. The main concern is double buffered root overwrites, as naively overwriting replicated pages in wrought with nasty edge cases that could cause data loss (thinking through some of these is a challenge left up to the reader). So Archia first corrupts the checksum of each page in the replica set, performs an fsync to commit the purposeful corruption, then performs the regular write operation. This is safe because Archia only ever overwrites the non-cannonical back buffer.
+
 
 ## Page Allocation
 
