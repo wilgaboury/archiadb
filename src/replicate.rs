@@ -72,6 +72,9 @@ impl<B: BlockIo> BlockIo for BlockIoReplicateIntern<B> {
         self.inner.buf()
     }
 
+    // note: trying to track and skip over bad pages has some issues. Consider writes are pre-emptively
+    // skipped for a bad page in a replica set, then the file is moved to a good disk, then new read
+    // reads stale data. Also, tracking underlynig block indexes only makes sense on hdds not ssds.
     async fn read(&self, pg_idx: PgIdx) -> PageReadResult<Self::Buf> {
         if self.replicas as usize == 1 {
             return self.inner.read(pg_idx).await;
