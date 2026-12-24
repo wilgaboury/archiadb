@@ -3,10 +3,11 @@ use anyhow::{Ok, Result, bail};
 use crate::{
     bio::{BlockIo, PageReadResultExt},
     bnode::{
-        self, BNodeBuf, BNodeHeader, BNodeKind, BNodeRootHeader, LeafValue, LeafValueGetResult,
-        SearchResult, SlotDisk, get_key_inner, get_key_leaf, get_page_ptr, get_value_leaf,
-        in_pg_len, in_pg_size_of, insert_at_inner, insert_at_leaf, insert_init_at_inner,
-        remaining_bytes, remove_at_inner, root_to_inner, search_inner, search_leaf, write_page_ptr,
+        self, BNodeBuf, BNodeHeader, BNodeKind, BNodeRootHeader, LeafValue, LeafValueEncoded,
+        LeafValueGetResult, SearchResult, SlotDisk, get_key_inner, get_key_leaf, get_page_ptr,
+        get_value_leaf, in_pg_len, in_pg_size_of, insert_at_inner, insert_at_leaf,
+        insert_init_at_inner, remaining_bytes, remove_at_inner, remove_at_leaf, root_to_inner,
+        search_inner, search_leaf, write_page_ptr,
     },
     btree::{ScanBoundry::Open, ScanState::End},
     db::TxnRoot,
@@ -423,9 +424,30 @@ where
     }
 }
 
+pub(crate) enum UpsertValue<'a> {
+    BTreeReplace((PgIdx, PgIdx)),
+    Value(LeafValue<'a>),
+}
+
+impl<'a> UpsertValue<'a> {
+    pub(crate) async fn encode<'b, 'c, B: BlockIo>(
+        self,
+        ctx: &mut LallocCtx<'b, 'c, B>,
+        flux: &mut Flux<B>,
+    ) -> Result<LeafValueEncoded<'a>> {
+        match self {
+            UpsertValue::BTreeReplace((pg1, pg2)) => Ok(LeafValueEncoded::Btree {
+                pg_idx_1: pg1,
+                pg_idx_2: pg2,
+            }),
+            UpsertValue::Value(value) => bnode::encode_value(value, ctx, flux).await,
+        }
+    }
+}
+
 pub(crate) async fn upsert<'a, 'b, B: BlockIo>(
     key: &[u8],
-    value: LeafValue<'_>,
+    value: UpsertValue<'_>,
     root: &mut [u8],
     txn_roots: &mut KeyTrieNodeChildren<TxnRoot<B>>,
     flux: &mut Flux<B>,
@@ -487,12 +509,13 @@ async fn upsert_leaf<'a, 'b, B: BlockIo>(
     search: SearchResult,
     mut fbuf: FluxBufMut<B>,
     key: &[u8],
-    value: LeafValue<'_>,
+    value: UpsertValue<'_>,
     txn_roots: &mut KeyTrieNodeChildren<TxnRoot<B>>,
     ctx: &mut LallocCtx<'a, 'b, B>,
     flux: &mut Flux<B>,
 ) -> Result<PrevUpsertSplitResult> {
-    let value = bnode::encode_value(value, ctx, flux).await?;
+    let btree_replace = matches!(value, UpsertValue::BTreeReplace(_));
+    let value = value.encode(ctx, flux).await?;
 
     let can_insert =
         remaining_bytes(fbuf.as_ref()) > in_pg_len(key) + value.len() + in_pg_size_of::<SlotDisk>();
@@ -500,7 +523,10 @@ async fn upsert_leaf<'a, 'b, B: BlockIo>(
         if let SearchResult::Exact(idx) = search
             && fbuf.as_ref().header().len() > 0
         {
-            remove_at_leaf(fbuf.as_mut(), idx, txn_roots, flux, ctx).await?;
+            if !btree_replace {
+                free_at_leaf(fbuf.as_mut(), idx, txn_roots, flux, ctx).await?;
+            }
+            remove_at_leaf(fbuf.as_mut(), idx);
         }
         insert_at_leaf(fbuf.as_mut(), search.idx(), key, &value);
         Ok(PrevUpsertSplitResult::Single(fbuf.idx()))
@@ -528,7 +554,8 @@ async fn upsert_leaf<'a, 'b, B: BlockIo>(
             };
 
             if let SearchResult::Exact(_) = search {
-                remove_at_leaf(insert.as_mut(), idx, txn_roots, flux, ctx).await?;
+                free_at_leaf(insert.as_mut(), idx, txn_roots, flux, ctx).await?;
+                remove_at_leaf(insert.as_mut(), idx);
             }
 
             insert_at_leaf(insert.as_mut(), idx, key, &value);
@@ -661,7 +688,7 @@ async fn upsert_split_inner<'a, 'b, B: BlockIo>(
     Ok(PrevUpsertSplitResult::Split(left.idx(), key, right.idx()))
 }
 
-async fn remove_at_leaf<'a, 'b, B: BlockIo>(
+async fn free_at_leaf<'a, 'b, B: BlockIo>(
     leaf_buf: &mut [u8],
     idx: InPgIdx,
     txn_roots: &mut KeyTrieNodeChildren<TxnRoot<B>>,
@@ -690,9 +717,6 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
                     },
                 )
                 .await?;
-
-                let key = get_key_leaf(leaf_buf, idx);
-                txn_roots.remove(key);
             } else {
                 // NOTE: if using cached roots when new, should add new visit function that takes root buf
                 visit_pages_btree_root(
@@ -706,6 +730,9 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
                 )
                 .await?;
             }
+
+            let key = get_key_leaf(leaf_buf, idx);
+            txn_roots.remove(key);
         }
         LeafValueGetResult::ValueEmbedded { loc: _, len: _ } => {
             // no-op
@@ -728,7 +755,6 @@ async fn remove_at_leaf<'a, 'b, B: BlockIo>(
             }
         },
     }
-    bnode::remove_at_leaf(leaf_buf, idx);
 
     Ok(())
 }
@@ -747,7 +773,8 @@ pub(crate) async fn delete<'a, 'b, B: BlockIo>(
 
     let (leaf_search, mut leaf_buf) = path.pop().unwrap();
 
-    remove_at_leaf(leaf_buf.as_mut(), leaf_search.idx(), txn_roots, flux, ctx).await?;
+    free_at_leaf(leaf_buf.as_mut(), leaf_search.idx(), txn_roots, flux, ctx).await?;
+    remove_at_leaf(leaf_buf.as_mut(), leaf_search.idx());
 
     let mut maybe_pg = if leaf_buf.as_ref().header().len() == 0 {
         flux.free(leaf_buf.idx(), ctx);
@@ -804,7 +831,10 @@ mod tests {
             BNodeKind::{self},
             BNodeRootHeader, LeafValue, LeafValueEncoded,
         },
-        btree::{BTreeGetResult, Scan, ScanBoundry, ScanDirection, ScanRange, delete, get, upsert},
+        btree::{
+            BTreeGetResult, Scan, ScanBoundry, ScanDirection, ScanRange, UpsertValue, delete, get,
+            upsert,
+        },
         defer::Defer,
         flux::Flux,
         key::KeyBuf,
@@ -1034,7 +1064,7 @@ mod tests {
 
                 upsert(
                     &key,
-                    LeafValue::Value(&value),
+                    UpsertValue::Value(LeafValue::Value(&value)),
                     &mut root,
                     &mut txn_roots,
                     &mut flux,
@@ -1045,7 +1075,7 @@ mod tests {
                 if rng.gen_bool(0.5) {
                     upsert(
                         &key,
-                        LeafValue::Value(&value),
+                        UpsertValue::Value(LeafValue::Value(&value)),
                         &mut root,
                         &mut txn_roots,
                         &mut flux,
@@ -1116,7 +1146,7 @@ mod tests {
 
                 upsert(
                     &key,
-                    LeafValue::Value(&value),
+                    UpsertValue::Value(LeafValue::Value(&value)),
                     &mut root,
                     &mut txn_roots,
                     &mut flux,
@@ -1230,7 +1260,7 @@ mod tests {
                 buf = u64::to_be_bytes(i);
                 upsert(
                     &buf,
-                    LeafValue::Value(&buf),
+                    UpsertValue::Value(LeafValue::Value(&buf)),
                     &mut root,
                     &mut txn_roots,
                     &mut flux,

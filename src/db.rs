@@ -1,14 +1,18 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Ok, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
-    bio::BlockIo,
+    bio::{BlockIo, PageReadResultExt},
     bll,
     bnode::{BNodeRootHeader, LeafValue},
-    btree::{self, BTreeGetResult},
+    btree::{self, BTreeGetResult, UpsertValue},
     defer::{Defer, DeferGuard},
     flux::{Flux, FluxBufMut},
     galloc::{Galloc, galloc_recover},
@@ -21,7 +25,8 @@ use crate::{
     trie::{KeyTrie, KeyTrieNode},
     uint::PgIdx,
     util::{
-        FrontBack, LockVec, collect_intermediary_decendants, from_bytes, from_bytes_mut, lca,
+        FrontBack, LockVec, ROOT_PAGE_IDX_1, ROOT_PAGE_IDX_2, btree_header_version,
+        collect_intermediary_decendants, from_bytes, from_bytes_mut, lca, order_front_back,
         read_root_w_retry,
     },
 };
@@ -169,6 +174,12 @@ pub(crate) struct TxnMutRoot<B: BlockIo> {
     lalloc: TxnMutRootLalloc,
 }
 
+impl<B: BlockIo> TxnMutRoot<B> {
+    pub(crate) async fn commit(self) -> Result<()> {
+        todo!()
+    }
+}
+
 pub(crate) struct TxnMutRootLalloc {
     // quick and dirty, but maybe these two fields should just be merged into Lalloc
     pub(crate) fb: FrontBack,
@@ -214,7 +225,7 @@ pub enum WriteValue<'a> {
 }
 
 impl<'a> WriteValue<'a> {
-    pub(crate) fn to_upsert(self) -> LeafValue<'a> {
+    pub(crate) fn to_leaf_val(self) -> LeafValue<'a> {
         match self {
             WriteValue::BTree => todo!(),
             WriteValue::Data(data) => LeafValue::Value(data),
@@ -389,10 +400,6 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             bail!("path is empty")
         }
 
-        // while not write and not exist, cache - shortcut can just traverse all cached
-        // until last and not exist, write node, track lalloc
-        // last node place, if btree insert new node
-
         let mut key_iter = path.as_ref().into_iter().peekable();
         let mut path_buf = KeyPathBuf::new();
         let mut i: usize = 0;
@@ -476,8 +483,6 @@ impl<'a, B: BlockIo> Txn<'a, B> {
                                 KeyTrieNode::new(TxnRoot::Cache(TxnCacheRoot { buf })),
                             );
                         }
-
-                        // trie_children.insert(key, KeyTrieNo)
                     }
                     _ => bail!("expected further traversal"),
                 }
@@ -502,9 +507,10 @@ impl<'a, B: BlockIo> Txn<'a, B> {
 
         lalloc.dirty = true;
 
+        // TODO: need to handle btree insertion and whatnot
         btree::upsert(
             key,
-            value.to_upsert(),
+            UpsertValue::Value(value.to_leaf_val()),
             root_buf,
             trie_children,
             &mut self.flux,
@@ -537,7 +543,16 @@ impl<'a, B: BlockIo> Txn<'a, B> {
     }
 
     pub async fn commit(&mut self) -> Result<()> {
-        let dirty_keys = self
+        let write_keys = self
+            .ops
+            .dfs_iter()
+            .filter_map(|(k, v)| match v {
+                LockType::Write => Some(k),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+
+        let dirty_write_keys = self
             .roots
             .dfs_iter()
             .filter_map(|(k, v)| match v {
@@ -551,36 +566,92 @@ impl<'a, B: BlockIo> Txn<'a, B> {
                 }
                 TxnRoot::New(_) => None,
             })
-            .collect::<Vec<_>>();
-        let dirty_lca = lca(dirty_keys.iter().map(|k| k.as_ref()));
+            .collect::<BTreeSet<_>>();
 
-        self.flux.flush_and_clear().await?;
-        self.db.bio.sync().await?;
+        let dirty_lca_key = lca(dirty_write_keys.iter().map(|k| k.as_ref()));
 
-        let mut wlock_keys = collect_intermediary_decendants(
-            dirty_lca.as_ref(),
-            dirty_keys.iter().map(|k| k.as_ref()),
+        let dirty_keys = collect_intermediary_decendants(
+            dirty_lca_key.as_ref(),
+            dirty_write_keys.iter().map(|k| k.as_ref()),
         );
-        wlock_keys.reverse(); // aquired in bottom-up order
-        let wlocks: Vec<_> = wlock_keys
-            .into_iter()
-            .map(|k| self.db.write_locks.get(k))
-            .collect();
-        let mut wgaurds = LockVec(Vec::with_capacity(wlocks.len()));
-        for wlock in wlocks.iter() {
-            wgaurds.0.push(wlock.lock().await);
+
+        {
+            let wlock_keys = dirty_keys.difference(&dirty_write_keys);
+            let wlocks: Vec<_> = wlock_keys
+                .into_iter()
+                .map(|k| self.db.write_locks.get(k.clone()))
+                .collect();
+            let mut wgaurds = LockVec(Vec::with_capacity(wlocks.len()));
+
+            // reverse is important here for bottom up lock ordering
+            for wlock in wlocks.iter().rev() {
+                wgaurds.0.push(wlock.lock().await);
+            }
+
+            let lca = self.get_dirty_lca(dirty_lca_key.as_ref()).await?;
+
+            self.upsert_dirty_to_lca(&dirty_keys).await?;
+
+            self.flux.flush_and_clear().await?;
+            self.db.bio.sync().await?;
+
+            lca.commit().await?;
+            self.db.bio.sync().await?;
         }
 
-        let _lca = self.roots.get(&dirty_lca).unwrap();
-
-        self.upsert_dirty_to_lca().await?;
-
         self.defer_guard.flush();
+        self.roots.root = None;
 
         Ok(())
     }
 
-    async fn upsert_dirty_to_lca(&mut self) -> Result<()> {
+    async fn get_dirty_lca(&self, key_path: &KeyPath) -> Result<TxnMutRoot<B>> {
+        let (mut pg1, mut pg2) = (ROOT_PAGE_IDX_1, ROOT_PAGE_IDX_2);
+
+        let mut key_buf = KeyPathBuf::new();
+        for key in key_path {
+            let (_, root, _, _) = read_root_w_retry(
+                &self.db,
+                key_buf.as_ref(),
+                pg1,
+                pg2,
+                Duration::from_millis(200),
+            )
+            .await?;
+
+            let mut ret: Option<BTreeGetResult> = None;
+            btree::get(key, root.as_ref(), &self.flux, &mut ret).await?;
+
+            match ret {
+                Some(BTreeGetResult::BTree { pg_idx_1, pg_idx_2 }) => {
+                    pg1 = pg_idx_1;
+                    pg2 = pg_idx_2;
+                }
+                _ => panic!("least common ancestor node must exist"),
+            }
+
+            key_buf.push(key);
+        }
+
+        let b1 = self.db.bio.read(pg1).await.unchecked()?;
+        let b2 = self.db.bio.read(pg2).await.unchecked()?;
+        let (front, buf, back, _) = order_front_back(pg1, b1, pg2, b2, btree_header_version)?;
+        let lalloc = Lalloc::from(buf.as_ref());
+        let mut lalloc_buf = buf.as_ref().to_vec().into_boxed_slice();
+        lalloc_buf.copy_from_slice(buf.as_ref());
+
+        Ok(TxnMutRoot {
+            buf,
+            lalloc: TxnMutRootLalloc {
+                fb: FrontBack::new(front, back),
+                buf: lalloc_buf,
+                lalloc,
+                dirty: true,
+            },
+        })
+    }
+
+    async fn upsert_dirty_to_lca(&mut self, dirty_keys: &BTreeSet<KeyPathBuf>) -> Result<()> {
         todo!()
     }
 }

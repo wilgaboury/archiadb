@@ -1,7 +1,7 @@
 use rapidhash::v3::rapidhash_v3;
 use rustix::fs::fstatvfs;
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs::File,
     os::fd::AsFd,
     panic,
@@ -29,6 +29,9 @@ macro_rules! const_assert {
         const _: () = assert!($($arg)*);
     };
 }
+
+pub(crate) const ROOT_PAGE_IDX_1: PgIdx = 3;
+pub(crate) const ROOT_PAGE_IDX_2: PgIdx = 4;
 
 pub const MAX_KEY_PATH_LEN: usize = u8::MAX as usize;
 pub const MAX_KEY_SIZE: usize = u8::MAX as usize;
@@ -247,8 +250,8 @@ pub(crate) fn lca<'a>(iter: impl IntoIterator<Item = &'a KeyPath>) -> KeyPathBuf
 pub(crate) fn collect_intermediary_decendants<'a>(
     lca: &KeyPath,
     iter: impl IntoIterator<Item = &'a KeyPath>,
-) -> Vec<KeyPathBuf> {
-    let mut set = HashSet::new();
+) -> BTreeSet<KeyPathBuf> {
+    let mut set = BTreeSet::new();
     set.insert(lca.to_owned());
 
     for path in iter {
@@ -259,9 +262,7 @@ pub(crate) fn collect_intermediary_decendants<'a>(
         }
     }
 
-    let mut ret = set.into_iter().collect::<Vec<_>>();
-    ret.sort();
-    ret
+    set
 }
 
 /// because Vec does not provide a garunteed drop order
