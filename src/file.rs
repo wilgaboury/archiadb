@@ -1,7 +1,7 @@
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -61,7 +61,7 @@ pub struct ProbeMetadata {
 }
 
 impl DbFile {
-    pub fn open<P: AsRef<Path>>(path: P, open_option: OpenOption) -> Result<Self> {
+    pub(crate) fn open<P: AsRef<Path>>(path: P, open_option: OpenOption) -> Result<Self> {
         let mut options = OpenOptions::new();
         options.read(true);
         options.write(true);
@@ -149,19 +149,29 @@ impl DbFile {
         })
     }
 
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn file(&self) -> &File {
+    pub(crate) fn file(&self) -> &File {
         &self.file
     }
 
     pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let mut file = OpenOptions::new().read(true).open(&self.path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
 
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(buf)?;
+            self.file.read_exact_at(buf, offset)?;
+        }
+
+        #[cfg(not(unix))]
+        {
+            let mut file = OpenOptions::new().read(true).open(&self.path)?;
+
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(buf)?;
+        }
 
         Ok(())
     }
@@ -234,6 +244,7 @@ pub fn sync_dir<P: AsRef<Path>>(dir: P) -> io::Result<()> {
 
     #[cfg(not(any(unix, windows)))]
     {
+        eprintln!("directory sync not supported on this platform");
         let _ = dir;
         Ok(())
     }

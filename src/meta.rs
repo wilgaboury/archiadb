@@ -1,8 +1,4 @@
-use std::{
-    fs::File,
-    os::unix::fs::FileExt,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -15,10 +11,7 @@ use crate::{
     replicate::Replicas,
     uint::{InPgIdxDisk, PgIdx, PgIdxDisk, U16, U64, U128},
     uring::MIN_PAGE_SIZE,
-    util::{
-        Checksum, from_bytes, from_bytes_mut, meta_header_version, order_front_back,
-        update_checksum,
-    },
+    util::{Checksum, from_bytes, from_bytes_mut, meta_header_version, order_front_back},
 };
 
 pub(crate) type MagicType = u128;
@@ -109,7 +102,7 @@ impl Meta {
 #[derive(Debug)]
 pub(crate) struct MetaHandler {
     fmt_ver: FmtVer,
-    pg_size: u64,
+    page_size: u64,
     root1: u64,
     root2: u64,
 
@@ -173,7 +166,7 @@ impl MetaHandler {
 
         Ok(Self {
             fmt_ver: meta.fmt_ver.get(),
-            pg_size: meta.pg_size.get(),
+            page_size: meta.pg_size.get(),
             root1: meta.root1.get(),
             root2: meta.root2.get(),
             len: AtomicU64::new(meta.len.get()),
@@ -191,7 +184,7 @@ impl MetaHandler {
     }
 
     pub(crate) fn page_size(&self) -> u64 {
-        self.pg_size
+        self.page_size
     }
 
     pub(crate) fn root1(&self) -> u64 {
@@ -204,47 +197,6 @@ impl MetaHandler {
 
     pub(crate) fn len(&self) -> u64 {
         self.len.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn try_mutate(&self, file: &File, f: impl FnOnce(&mut Meta)) -> Result<()> {
-        let mut inner_guard = self.inner.try_lock()?;
-        let inner = &mut *inner_guard;
-        self.mutate_helper(file, f, inner)
-    }
-
-    // TODO: deprecate/reimplement - not safe to use with replication
-    pub(crate) fn mutate(&self, file: &File, f: impl FnOnce(&mut Meta)) -> Result<()> {
-        let mut inner_guard = self.inner.blocking_lock();
-        let inner = &mut *inner_guard;
-        self.mutate_helper(file, f, inner)
-    }
-
-    fn mutate_helper(
-        &self,
-        file: &File,
-        f: impl FnOnce(&mut Meta),
-        inner: &mut Inner,
-    ) -> Result<()> {
-        let len = {
-            inner.version += 1;
-            inner.back.copy_from_slice(&inner.front);
-            let meta = from_bytes_mut::<Meta>(&mut inner.back);
-            f(meta);
-            meta.version.set(inner.version);
-            let len = meta.len.get();
-            update_checksum(&mut inner.back);
-
-            let offset = if inner.is_first { self.pg_size } else { 0 };
-            file.write_at(&inner.back, offset)?;
-            file.sync_all()?;
-
-            std::mem::swap(&mut inner.front, &mut inner.back);
-            inner.is_first = !inner.is_first;
-            len
-        };
-        self.len.store(len, Ordering::Release);
-
-        Ok(())
     }
 
     pub(crate) async fn mutate_async<B: BlockIo>(
@@ -292,7 +244,7 @@ impl MetaHandler {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::os::unix::fs::FileExt;
+    use std::io::{Seek, SeekFrom, Write};
 
     use anyhow::Result;
     use function_name::named;
@@ -302,34 +254,6 @@ mod tests {
     use crate::replicate::Replicas;
     use crate::test::TmpDir;
     use crate::util::{from_bytes, from_bytes_mut, update_checksum};
-
-    #[named]
-    #[test]
-    fn test_mutate_sync() -> Result<()> {
-        let temp_dir = TmpDir::new(function_name!())?;
-
-        let file = temp_dir.file_raw_at("sync.db")?;
-        let meta_hand = temp_dir.meta_at("sync.db")?;
-
-        let mut buf = vec![0u8; meta_hand.pg_size as usize];
-
-        meta_hand.mutate(&file, |m| m.len.set(100))?;
-        file.read_at(&mut buf, meta_hand.pg_size)?;
-        let meta = from_bytes::<Meta>(&buf);
-        assert_eq!(meta.len.get(), 100);
-
-        meta_hand.mutate(&file, |m| m.len.set(101))?;
-        file.read_at(&mut buf, 0)?;
-        let meta = from_bytes::<Meta>(&buf);
-        assert_eq!(meta.len.get(), 101);
-
-        meta_hand.mutate(&file, |m| m.len.set(0x0000005544332211))?;
-        file.read_at(&mut buf, meta_hand.pg_size)?;
-        let meta = from_bytes::<Meta>(&buf);
-        assert_eq!(meta.len.get(), 0x0000005544332211);
-
-        Ok(())
-    }
 
     #[named]
     #[test]
@@ -383,13 +307,15 @@ mod tests {
     #[named]
     #[test]
     fn test_corrption() -> Result<()> {
-        fn corrupt_page(file: &File, page_size: u64, page_num: u64) -> Result<()> {
-            file.write_all_at(&[0u8; 1], page_num * page_size)?;
+        fn corrupt_page(file: &mut File, page_size: u64, page_num: u64) -> Result<()> {
+            file.seek(SeekFrom::Start(page_num * page_size))?;
+            file.write_all(&[0u8; 1])?;
             Ok(())
         }
 
-        fn fix_corrupt_page(file: &File, page_size: u64, page_num: u64) -> Result<()> {
-            file.write_all_at(&MAGIC.to_le_bytes()[0..1], page_num * page_size)?;
+        fn fix_corrupt_page(file: &mut File, page_size: u64, page_num: u64) -> Result<()> {
+            file.seek(SeekFrom::Start(page_num * page_size))?;
+            file.write_all(&MAGIC.to_le_bytes()[0..1])?;
             Ok(())
         }
 
@@ -397,28 +323,28 @@ mod tests {
         let loc = "meta.db";
         let page_size = {
             let meta_hand = temp_dir.meta_at(loc)?;
-            meta_hand.pg_size
+            meta_hand.page_size
         };
-        let file = temp_dir.file_raw_at(loc)?;
+        let mut file = temp_dir.file_raw_at(loc)?;
 
-        corrupt_page(&file, page_size, 0)?;
-        corrupt_page(&file, page_size, 1)?;
+        corrupt_page(&mut file, page_size, 0)?;
+        corrupt_page(&mut file, page_size, 1)?;
         {
             assert!(temp_dir.meta_at(loc).is_err());
         }
 
-        fix_corrupt_page(&file, page_size, 0)?;
+        fix_corrupt_page(&mut file, page_size, 0)?;
         {
             assert!(temp_dir.meta_at(loc)?.inner.blocking_lock().is_first);
         }
 
-        corrupt_page(&file, page_size, 0)?;
-        fix_corrupt_page(&file, page_size, 1)?;
+        corrupt_page(&mut file, page_size, 0)?;
+        fix_corrupt_page(&mut file, page_size, 1)?;
         {
             assert!(!temp_dir.meta_at(loc)?.inner.blocking_lock().is_first);
         }
 
-        fix_corrupt_page(&file, page_size, 0)?;
+        fix_corrupt_page(&mut file, page_size, 0)?;
         {
             assert!(temp_dir.meta_at(loc)?.inner.blocking_lock().is_first);
         }
@@ -431,7 +357,8 @@ mod tests {
         }
         update_checksum(&mut buf);
 
-        file.write_all_at(&buf, page_size)?;
+        file.seek(SeekFrom::Start(page_size))?;
+        file.write_all(&buf)?;
         {
             let meta_hand = temp_dir.meta_at(loc)?;
             let inner = meta_hand.inner.blocking_lock();

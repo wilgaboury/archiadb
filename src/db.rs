@@ -668,7 +668,10 @@ impl<'a, B: BlockIo> Txn<'a, B> {
 #[coverage(off)]
 #[cfg(test)]
 mod tests {
-    use std::{fs::File, os::unix::fs::FileExt};
+    use std::{
+        fs::File,
+        io::{Read, Seek, SeekFrom, Write},
+    };
 
     use crate::{
         meta::{MAGIC, MagicType},
@@ -684,13 +687,19 @@ mod tests {
     #[named]
     #[tokio::test]
     async fn magic_check() -> Result<()> {
-        fn corrput_magic(page_size: PgIdx, file: &File, loc: InPgIdx) -> Result<()> {
+        fn corrput_magic(page_size: PgIdx, file: &mut File, loc: InPgIdx) -> Result<()> {
             let mut buf = vec![0u8; page_size as usize];
-            file.read_exact_at(&mut buf, (loc * page_size) as u64)?;
+
+            file.seek(SeekFrom::Start((loc * page_size) as u64))?;
+            file.read_exact(&mut buf)?;
+
             let bad_magic = MagicType::to_le_bytes(MAGIC + 1);
             buf[0..size_of::<MagicType>()].copy_from_slice(&bad_magic);
             update_checksum(&mut buf);
-            file.write_all_at(&buf, (loc * page_size) as u64)?;
+
+            file.seek(SeekFrom::Start((loc * page_size) as u64))?;
+            file.write_all(&buf)?;
+
             Ok(())
         }
 
@@ -699,8 +708,8 @@ mod tests {
         let page_size = db.inner.bio.page_size();
         db.try_close()?;
 
-        corrput_magic(page_size, &tmp.file_raw()?, 0)?;
-        corrput_magic(page_size, &tmp.file_raw()?, 1)?;
+        corrput_magic(page_size, &mut tmp.file_raw()?, 0)?;
+        corrput_magic(page_size, &mut tmp.file_raw()?, 1)?;
 
         let err = tmp.db().await.unwrap_err();
 
