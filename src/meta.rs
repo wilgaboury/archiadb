@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -14,7 +14,7 @@ use crate::{
     file::DbFile,
     replicate::Replicas,
     uint::{InPgIdxDisk, PgIdx, PgIdxDisk, U16, U64, U128},
-    uring::{MAX_PAGE_SIZE, MIN_PAGE_SIZE},
+    uring::MIN_PAGE_SIZE,
     util::{
         Checksum, from_bytes, from_bytes_mut, meta_header_version, order_front_back,
         update_checksum,
@@ -32,7 +32,26 @@ pub(crate) const NUM_HEADER_PAGES: u64 = 2;
 pub(crate) enum FmtVer {
     V1 = 0,
 }
-pub(crate) type FmtVerDisk = U16;
+
+#[repr(C, packed)]
+pub(crate) struct FmtVerDisk(U16);
+
+impl FmtVerDisk {
+    pub(crate) fn new(value: FmtVer) -> Self {
+        Self(U16::new(value as u64))
+    }
+
+    pub(crate) fn get(&self) -> FmtVer {
+        match self.0.get() {
+            0 => FmtVer::V1,
+            _ => FmtVer::V1,
+        }
+    }
+
+    pub(crate) fn set(&mut self, value: FmtVer) {
+        self.0.set(value as u64);
+    }
+}
 
 const CUR_FMT_VER: FmtVer = FmtVer::V1;
 
@@ -59,7 +78,6 @@ pub(crate) struct Meta {
     pub(crate) root2: PgIdxDisk,
 
     pub(crate) version: U64,
-    pub(crate) open: u8,
     pub(crate) len: PgIdxDisk,
 
     // global alloc data
@@ -73,70 +91,18 @@ const_assert!(size_of::<Meta>() + size_of::<Checksum>() < MIN_PAGE_SIZE as usize
 impl Meta {
     pub(crate) fn init(&mut self, page_size: u64, replicas: Replicas, stripe: PgIdx) {
         self.magic.set(MAGIC);
-        self.fmt_ver.set(CUR_FMT_VER as u64);
+        self.fmt_ver.set(CUR_FMT_VER);
         self.pg_size.set(page_size);
         self.replicas = replicas as u8;
         self.stripe.set(stripe);
         self.root1.set(NUM_HEADER_PAGES);
         self.root2.set(NUM_HEADER_PAGES + 1);
 
-        self.set_version(0);
-        self.set_len(NUM_HEADER_PAGES);
+        self.version.set(0);
+        self.len.set(NUM_HEADER_PAGES);
 
-        self.set_galloc_fidx(0);
-        self.set_galloc_bidx(0);
-    }
-
-    pub(crate) fn magic(&self) -> MagicType {
-        self.magic.get()
-    }
-
-    pub(crate) fn fmt_ver(&self) -> FmtVer {
-        self.fmt_ver.get().try_into().unwrap()
-    }
-
-    pub(crate) fn pg_size(&self) -> u64 {
-        self.pg_size.get()
-    }
-
-    pub(crate) fn root1(&self) -> u64 {
-        self.root1.get()
-    }
-
-    pub(crate) fn root2(&self) -> u64 {
-        self.root2.get()
-    }
-
-    pub(crate) fn version(&self) -> u64 {
-        self.version.get()
-    }
-
-    fn set_version(&mut self, ver: u64) {
-        self.version.set(ver);
-    }
-
-    pub(crate) fn len(&self) -> u64 {
-        self.len.get()
-    }
-
-    pub(crate) fn set_len(&mut self, len: u64) {
-        self.len.set(len);
-    }
-
-    pub(crate) fn galloc_fidx(&self) -> u64 {
-        self.galloc_fidx.get()
-    }
-
-    pub(crate) fn set_galloc_fidx(&mut self, idx: u64) {
-        self.galloc_fidx.set(idx);
-    }
-
-    pub(crate) fn galloc_bidx(&self) -> u64 {
-        self.galloc_bidx.get()
-    }
-
-    pub(crate) fn set_galloc_bidx(&mut self, idx: u64) {
-        self.galloc_bidx.set(idx);
+        self.galloc_fidx.set(0);
+        self.galloc_bidx.set(0);
     }
 }
 
@@ -206,13 +172,13 @@ impl MetaHandler {
         let meta = from_bytes::<Meta>(&front);
 
         Ok(Self {
-            fmt_ver: meta.fmt_ver(),
-            pg_size: meta.pg_size(),
-            root1: meta.root1(),
-            root2: meta.root2(),
-            len: AtomicU64::new(meta.len()),
+            fmt_ver: meta.fmt_ver.get(),
+            pg_size: meta.pg_size.get(),
+            root1: meta.root1.get(),
+            root2: meta.root2.get(),
+            len: AtomicU64::new(meta.len.get()),
             inner: Mutex::new(Inner {
-                version: meta.version(),
+                version: meta.version.get(),
                 is_first,
                 front,
                 back,
@@ -263,8 +229,8 @@ impl MetaHandler {
             inner.back.copy_from_slice(&inner.front);
             let meta = from_bytes_mut::<Meta>(&mut inner.back);
             f(meta);
-            meta.set_version(inner.version);
-            let len = meta.len();
+            meta.version.set(inner.version);
+            let len = meta.len.get();
             update_checksum(&mut inner.back);
 
             let offset = if inner.is_first { self.pg_size } else { 0 };
@@ -292,8 +258,8 @@ impl MetaHandler {
             inner.back.copy_from_slice(&inner.front);
             let meta = from_bytes_mut::<Meta>(&mut inner.back);
             f(meta);
-            meta.set_version(inner.version);
-            let len = meta.len();
+            meta.version.set(inner.version);
+            let len = meta.len.get();
 
             let pg_idx = if inner.is_first { 1 } else { 0 };
             {
@@ -317,30 +283,6 @@ impl MetaHandler {
         let inner = &mut *inner_guard;
         let meta = from_bytes::<Meta>(&inner.front);
         f(meta)
-    }
-
-    fn read_page_size(file: &File) -> Result<u64> {
-        let offset: u64 = (size_of::<MagicTypeDisk>() + size_of::<FmtVerDisk>()) as u64;
-        let mut buf = [0u8; size_of::<InPgIdxDisk>()];
-        let read = file.read_at(&mut buf, offset)?;
-        if read < size_of::<InPgIdxDisk>() {
-            bail!("File too small to contain metadata");
-        }
-        let page_size = from_bytes::<InPgIdxDisk>(&buf).get();
-        if page_size < MIN_PAGE_SIZE || page_size % MIN_PAGE_SIZE != 0 || page_size > MAX_PAGE_SIZE
-        {
-            bail!("Invalid page size in metadata");
-        }
-        Ok(page_size)
-    }
-
-    fn read_buf(file: &File, page_size: u64, offset: u64) -> Result<Box<[u8]>> {
-        let mut buf = vec![0u8; page_size as usize];
-        let read = file.read_at(&mut buf, offset)?;
-        if read < size_of::<Meta>() {
-            bail!("File too small to contain metadata");
-        }
-        Ok(buf.into())
     }
 }
 
@@ -369,20 +311,20 @@ mod tests {
 
         let mut buf = vec![0u8; meta_hand.pg_size as usize];
 
-        meta_hand.mutate(&file, |m| m.set_len(100))?;
+        meta_hand.mutate(&file, |m| m.len.set(100))?;
         file.read_at(&mut buf, meta_hand.pg_size)?;
         let meta = from_bytes::<Meta>(&buf);
-        assert_eq!(meta.len(), 100);
+        assert_eq!(meta.len.get(), 100);
 
-        meta_hand.mutate(&file, |m| m.set_len(101))?;
+        meta_hand.mutate(&file, |m| m.len.set(101))?;
         file.read_at(&mut buf, 0)?;
         let meta = from_bytes::<Meta>(&buf);
-        assert_eq!(meta.len(), 101);
+        assert_eq!(meta.len.get(), 101);
 
-        meta_hand.mutate(&file, |m| m.set_len(0x0000005544332211))?;
+        meta_hand.mutate(&file, |m| m.len.set(0x0000005544332211))?;
         file.read_at(&mut buf, meta_hand.pg_size)?;
         let meta = from_bytes::<Meta>(&buf);
-        assert_eq!(meta.len(), 0x0000005544332211);
+        assert_eq!(meta.len.get(), 0x0000005544332211);
 
         Ok(())
     }
@@ -399,22 +341,22 @@ mod tests {
             .build()?;
 
         let result: Result<()> = rt.block_on(async {
-            meta_hand.mutate_async(&fio, |m| m.set_len(100)).await?;
+            meta_hand.mutate_async(&fio, |m| m.len.set(100)).await?;
             let buf = fio.read(1).await?;
             let meta = from_bytes::<Meta>(&buf.as_ref());
-            assert_eq!(meta.len(), 100);
+            assert_eq!(meta.len.get(), 100);
 
-            meta_hand.mutate_async(&fio, |m| m.set_len(101)).await?;
+            meta_hand.mutate_async(&fio, |m| m.len.set(101)).await?;
             let buf = fio.read(0).await?;
             let meta = from_bytes::<Meta>(&buf.as_ref());
-            assert_eq!(meta.len(), 101);
+            assert_eq!(meta.len.get(), 101);
 
             meta_hand
-                .mutate_async(&fio, |m| m.set_len(0x0000005544332211))
+                .mutate_async(&fio, |m| m.len.set(0x0000005544332211))
                 .await?;
             let buf = fio.read(1).await?;
             let meta = from_bytes::<Meta>(&buf.as_ref());
-            assert_eq!(meta.len(), 0x0000005544332211);
+            assert_eq!(meta.len.get(), 0x0000005544332211);
 
             Ok(())
         });
@@ -483,7 +425,7 @@ mod tests {
         {
             let meta = from_bytes_mut::<Meta>(&mut buf);
             meta.init(page_size, Replicas::ONE, 1);
-            meta.set_version(meta.version() + 1);
+            meta.version.set(meta.version.get() + 1);
         }
         update_checksum(&mut buf);
 

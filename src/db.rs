@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeSet, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use anyhow::{Context, Ok, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -111,7 +107,7 @@ pub(crate) async fn init_db_root<B: BlockIo>(meta: &MetaHandler, bio: &B) -> Res
     bio.sync().await?;
 
     meta.mutate_async(bio, |meta| {
-        meta.set_len(4);
+        meta.len.set(4);
     })
     .await?;
 
@@ -543,7 +539,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
     }
 
     pub async fn commit(&mut self) -> Result<()> {
-        let write_keys = self
+        let _write_keys = self
             .ops
             .dfs_iter()
             .filter_map(|(k, v)| match v {
@@ -651,7 +647,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         })
     }
 
-    async fn upsert_dirty_to_lca(&mut self, dirty_keys: &BTreeSet<KeyPathBuf>) -> Result<()> {
+    async fn upsert_dirty_to_lca(&mut self, _dirty_keys: &BTreeSet<KeyPathBuf>) -> Result<()> {
         todo!()
     }
 }

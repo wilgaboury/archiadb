@@ -1,7 +1,7 @@
 use rapidhash::v3::rapidhash_v3;
 use rustix::fs::fstatvfs;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     fs::File,
     os::fd::AsFd,
     panic,

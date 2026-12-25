@@ -161,7 +161,6 @@ mod tests {
             let fio = tmp.fio()?;
             let mut buf = fio.read(0).await?;
             let meta = from_bytes_mut::<Meta>(buf.as_mut());
-            meta.open = 0;
             assert_eq!(0, meta.version.get());
             meta.version.set(meta.version.get() + 1);
             meta.galloc_fidx.set(2);

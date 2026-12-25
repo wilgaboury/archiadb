@@ -75,7 +75,14 @@ where
     );
 
     let meta = from_bytes::<Meta>(meta_buf.as_ref());
-    visit_pages_btree_root(meta.root1(), meta.root2(), user_data, read, callback).await?;
+    visit_pages_btree_root(
+        meta.root1.get(),
+        meta.root2.get(),
+        user_data,
+        read,
+        callback,
+    )
+    .await?;
 
     Ok(())
 }

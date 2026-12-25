@@ -138,6 +138,31 @@ impl U16 {
     }
 }
 
+#[repr(C, packed)]
+pub(crate) struct Bool(u8);
+
+impl Bool {
+    pub(crate) fn new(value: bool) -> Self {
+        Self(bool_to_int(value))
+    }
+
+    pub(crate) fn get(&self) -> bool {
+        int_to_bool(self.0)
+    }
+
+    pub(crate) fn set(&mut self, value: bool) {
+        self.0 = bool_to_int(value);
+    }
+}
+
+pub(crate) fn bool_to_int(value: bool) -> u8 {
+    if value { 1 } else { 0 }
+}
+
+pub(crate) fn int_to_bool(value: u8) -> bool {
+    value > 0
+}
+
 #[coverage(off)]
 #[cfg(test)]
 mod test {
