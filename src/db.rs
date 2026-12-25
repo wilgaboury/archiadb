@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
-    bio::{BlockIo, PageReadResultExt},
+    bio::{BlockIo, PageReadResultExt, WriteOptions},
     bll,
     bnode::{BNodeRootHeader, LeafValue},
     btree::{self, BTreeGetResult, UpsertValue},
@@ -15,7 +15,7 @@ use crate::{
     karc::Karc,
     key::{KeyPath, KeyPathBuf},
     key_path,
-    lalloc::{Lalloc, LallocCtx},
+    lalloc::{Lalloc, LallocCtx, write_fl_and_reset},
     lock::{Lock, LockGuard, LockType},
     meta::MetaHandler,
     trie::{KeyTrie, KeyTrieNode},
@@ -168,12 +168,6 @@ pub(crate) struct TxnCacheRoot<B: BlockIo> {
 pub(crate) struct TxnMutRoot<B: BlockIo> {
     buf: B::Buf,
     lalloc: TxnMutRootLalloc,
-}
-
-impl<B: BlockIo> TxnMutRoot<B> {
-    pub(crate) async fn commit(self) -> Result<()> {
-        todo!()
-    }
 }
 
 pub(crate) struct TxnMutRootLalloc {
@@ -539,15 +533,6 @@ impl<'a, B: BlockIo> Txn<'a, B> {
     }
 
     pub async fn commit(&mut self) -> Result<()> {
-        let _write_keys = self
-            .ops
-            .dfs_iter()
-            .filter_map(|(k, v)| match v {
-                LockType::Write => Some(k),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
-
         let dirty_write_keys = self
             .roots
             .dfs_iter()
@@ -591,12 +576,40 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             self.flux.flush_and_clear().await?;
             self.db.bio.sync().await?;
 
-            lca.commit().await?;
-            self.db.bio.sync().await?;
+            self.write_root(lca).await?;
+            self.db.bio.sync().await?
         }
 
         self.defer_guard.flush();
         self.roots.root = None;
+
+        Ok(())
+    }
+
+    async fn write_root(&mut self, root: TxnMutRoot<B>) -> Result<()> {
+        let TxnMutRoot {
+            mut buf,
+            mut lalloc,
+        } = root;
+
+        {
+            let (mut ctx, flux) = self.to_lalloc_ctx_and_flux(&mut lalloc);
+            write_fl_and_reset(buf.as_mut(), &mut ctx, flux).await?;
+        }
+
+        // update version
+        {
+            let new_root_header = from_bytes_mut::<BNodeRootHeader>(buf.as_mut());
+            let cur_root_header = from_bytes::<BNodeRootHeader>(&lalloc.buf);
+            new_root_header
+                .version
+                .set(cur_root_header.version.get() + 1);
+        }
+
+        self.db
+            .bio
+            .write_with_options(lalloc.fb.back(), buf, &WriteOptions::overwrite())
+            .await?;
 
         Ok(())
     }

@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    bio::{BlockIo, PageReadResultExt},
+    bio::{BlockIo, PageReadResultExt, WriteOptions},
     bnode::{BNodeRootHeader, in_pg_size_of},
     db::TxnMutRootLalloc,
     defer::DeferGuard,
@@ -420,7 +420,8 @@ pub(crate) async fn encode_arena_and_sync<B: BlockIo>(
     header.version.set(header.version.get() + 1);
     let mut rbuf = bio.buf();
     rbuf.as_mut().copy_from_slice(&root.buf);
-    bio.write(root.fb.back(), rbuf).await?;
+    bio.write_with_options(root.fb.back(), rbuf, &WriteOptions::overwrite())
+        .await?;
     bio.sync().await?;
     root.fb.flip();
 

@@ -2,7 +2,7 @@ use anyhow::Result;
 use tokio::sync::Mutex;
 
 use crate::{
-    bio::{BlockIo, PageReadResultExt},
+    bio::{BlockIo, PageReadResultExt, WriteOptions},
     bnode::BNodeRootHeader,
     lalloc::Arena,
     meta::MetaHandler,
@@ -62,7 +62,8 @@ pub(crate) async fn galloc_no_lock<B: BlockIo>(
     btree.arena.next.set(0);
     let mut tmp_buf = bio.buf();
     tmp_buf.as_mut().copy_from_slice(root_buf.as_ref());
-    bio.write(fb.back(), tmp_buf).await?;
+    bio.write_with_options(fb.back(), tmp_buf, &WriteOptions::overwrite())
+        .await?;
     fb.flip();
     bio.sync().await?;
 

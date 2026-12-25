@@ -69,6 +69,12 @@ impl Default for WriteOptions {
     }
 }
 
+impl WriteOptions {
+    pub(crate) fn overwrite() -> Self {
+        Self::builder().overwrite(true).build()
+    }
+}
+
 pub trait BlockIo: Clone + Send + Sync {
     type Buf: AsMut<[u8]> + AsRef<[u8]> + Send + Debug;
 

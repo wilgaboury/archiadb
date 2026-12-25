@@ -149,6 +149,7 @@ impl<B: BlockIo> BlockIo for BlockIoReplicateIntern<B> {
                     let idx = self.map_idx(pg_idx, i);
 
                     // read is important here because clearing the first meta buf could cause a file probe failure
+                    // TODO: special read for index 0, otherwise clear
                     let mut buf = self.inner.read(idx).await.unchecked()?;
                     update_checksum(buf.as_mut());
                     corrupt_checksum(buf.as_mut());
@@ -404,7 +405,7 @@ mod tests {
         let truth = buf.clone();
 
         let _ = bio
-            .write_with_options(0, buf, &WriteOptions::builder().overwrite(true).build())
+            .write_with_options(0, buf, &WriteOptions::overwrite())
             .await;
 
         for i in 0..4 {
@@ -415,11 +416,7 @@ mod tests {
         FAIL_AFTER_CLEAR.store(false, Ordering::Release);
 
         let _ = bio
-            .write_with_options(
-                0,
-                truth.clone(),
-                &WriteOptions::builder().overwrite(true).build(),
-            )
+            .write_with_options(0, truth.clone(), &WriteOptions::overwrite())
             .await;
 
         for i in 0..4 {
@@ -520,11 +517,7 @@ mod tests {
         let not_true2 = truth;
 
         let _ = bio
-            .write_with_options(
-                0,
-                not_true1.clone(),
-                &WriteOptions::builder().overwrite(true).build(),
-            )
+            .write_with_options(0, not_true1.clone(), &WriteOptions::overwrite())
             .await;
 
         assert_ne!(not_true1, ubio1.read(0).await.unchecked()?);

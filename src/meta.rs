@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
-    bio::{BlockIo, PageReadResultExt},
+    bio::{BlockIo, PageReadResultExt, WriteOptions},
     const_assert,
     file::DbFile,
     replicate::Replicas,
@@ -212,6 +212,7 @@ impl MetaHandler {
         self.mutate_helper(file, f, inner)
     }
 
+    // TODO: deprecate/reimplement - not safe to use with replication
     pub(crate) fn mutate(&self, file: &File, f: impl FnOnce(&mut Meta)) -> Result<()> {
         let mut inner_guard = self.inner.blocking_lock();
         let inner = &mut *inner_guard;
@@ -265,7 +266,8 @@ impl MetaHandler {
             {
                 let mut buf = bio.buf();
                 buf.as_mut().copy_from_slice(&inner.back);
-                bio.write(pg_idx, buf).await?;
+                bio.write_with_options(pg_idx, buf, &WriteOptions::overwrite())
+                    .await?;
                 bio.sync().await?;
             }
 
