@@ -3,6 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -13,8 +14,8 @@ use crate::{
     meta::Meta,
     replicate::{Replicas, logical_to_physical_intern},
     uint::{InPgIdx, PgIdx},
-    uring::{MAX_PAGE_SIZE, MIN_PAGE_SIZE, choose_page_size},
-    util::{from_bytes, from_bytes_mut, update_checksum},
+    uring::{MAX_PAGE_SIZE, MIN_PAGE_SIZE},
+    util::{choose_page_size, from_bytes, from_bytes_mut, update_checksum},
 };
 
 #[derive(Debug)]
@@ -99,20 +100,7 @@ impl DbFile {
             OpenOrCreate(create_options) => create_options,
         };
 
-        let init_path = init_path(path.as_ref())?;
-        // TODO: ideally we should never silently delete existing files
-        if let Err(e) = fs::remove_file(&init_path) {
-            if e.kind() != io::ErrorKind::NotFound {
-                return Err(anyhow!(e));
-            }
-        }
-
-        let mut init_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&init_path)?;
-        init_file.try_lock()?;
+        let (init_path, mut init_file) = create_hidden_init_file(&path)?;
 
         {
             let page_size = choose_page_size(&file)?;
@@ -214,7 +202,7 @@ fn init_path(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(new_name))
 }
 
-pub fn sync_parent_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+pub(crate) fn sync_parent_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let parent = path
         .as_ref()
         .parent()
@@ -224,7 +212,7 @@ pub fn sync_parent_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     sync_dir(parent)
 }
 
-pub fn sync_dir<P: AsRef<Path>>(dir: P) -> io::Result<()> {
+pub(crate) fn sync_dir<P: AsRef<Path>>(dir: P) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(dir)?.sync_all()
@@ -246,6 +234,49 @@ pub fn sync_dir<P: AsRef<Path>>(dir: P) -> io::Result<()> {
     {
         eprintln!("directory sync not supported on this platform");
         let _ = dir;
+        Ok(())
+    }
+}
+
+pub(crate) fn create_hidden_init_file<P: AsRef<Path>>(path: P) -> Result<(PathBuf, File)> {
+    let name = path
+        .as_ref()
+        .file_name()
+        .ok_or_else(|| anyhow!("database path must point to file"))?;
+    let mut new_name = OsString::from(".");
+    new_name.push(name);
+    new_name.push(".init_");
+
+    let start = Instant::now();
+    let mut i = 0;
+    loop {
+        new_name.push(format!("{}", i));
+        let open_path = path.as_ref().with_file_name(&new_name);
+        if let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&open_path)
+        {
+            if file.try_lock().is_ok() {
+                return Ok((open_path, file));
+            }
+        }
+
+        if Instant::now().duration_since(start) >= Duration::from_millis(500) {
+            bail!("timed out trying to create temp file")
+        }
+
+        i += 1;
+    }
+}
+
+#[coverage(off)]
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+
+    fn test() -> Result<()> {
         Ok(())
     }
 }

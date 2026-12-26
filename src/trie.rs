@@ -23,7 +23,7 @@ pub(crate) struct KeyTrieNode<T> {
 }
 
 impl<T> KeyTrie<T> {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { root: None }
     }
 
@@ -80,7 +80,7 @@ impl<T> KeyTrie<T> {
 
     // TODO: this is super useless, we have keys, tree lca is overkill
     /// Lowest common ancestor of dirty nodes
-    pub fn lca<F: Fn(&T) -> bool>(&self, cond: F) -> Option<KeyPathBuf> {
+    pub(crate) fn lca<F: Fn(&T) -> bool>(&self, cond: F) -> Option<KeyPathBuf> {
         let mut first: Option<KeyPathBuf> = None;
         let mut last: Option<KeyPathBuf> = None;
         if let Some(root) = self.root.as_ref() {
@@ -105,25 +105,25 @@ impl<T> KeyTrie<T> {
         }
     }
 
-    pub fn bfs_iter(&self) -> KeyTrieBfsIter<'_, T> {
+    pub(crate) fn bfs_iter(&self) -> KeyTrieBfsIter<'_, T> {
         KeyTrieBfsIter::new(self)
     }
 
-    pub fn bfs_iter_mut(&mut self) -> KeyTrieBfsIterMut<'_, T> {
+    pub(crate) fn bfs_iter_mut(&mut self) -> KeyTrieBfsIterMut<'_, T> {
         KeyTrieBfsIterMut::new(self)
     }
 
-    pub fn dfs_iter(&self) -> KeyTrieDfsIter<'_, T> {
+    pub(crate) fn dfs_iter(&self) -> KeyTrieDfsIter<'_, T> {
         KeyTrieDfsIter::new(self)
     }
 
-    pub fn dfs_iter_mut(&mut self) -> KeyTrieDfsIterMut<'_, T> {
+    pub(crate) fn dfs_iter_mut(&mut self) -> KeyTrieDfsIterMut<'_, T> {
         KeyTrieDfsIterMut::new(self)
     }
 }
 
 impl KeyTrie<LockType> {
-    pub fn insert_lock(&mut self, path: &KeyPath, lock_type: LockType) -> Result<()> {
+    pub(crate) fn insert_lock(&mut self, path: &KeyPath, lock_type: LockType) -> Result<()> {
         let next_lock_type = if path.len() == 0 {
             lock_type
         } else {
@@ -338,7 +338,7 @@ pub(crate) struct KeyTrieDfsIter<'a, T> {
 }
 
 impl<'a, T> KeyTrieDfsIter<'a, T> {
-    pub fn new(trie: &KeyTrie<T>) -> Self {
+    pub(crate) fn new(trie: &KeyTrie<T>) -> Self {
         let mut ret = Self {
             stack: Vec::new(),
             visited: HashSet::new(),
@@ -367,7 +367,7 @@ pub(crate) struct KeyTrieDfsIterMut<'a, T> {
 }
 
 impl<'a, T> KeyTrieDfsIterMut<'a, T> {
-    pub fn new(trie: &mut KeyTrie<T>) -> Self {
+    pub(crate) fn new(trie: &mut KeyTrie<T>) -> Self {
         let mut ret = Self {
             stack: Vec::new(),
             visited: HashSet::new(),
@@ -427,7 +427,7 @@ pub(crate) struct KeyTrieBfsIter<'a, T> {
 }
 
 impl<'a, T> KeyTrieBfsIter<'a, T> {
-    pub fn new(trie: &'a KeyTrie<T>) -> Self {
+    pub(crate) fn new(trie: &'a KeyTrie<T>) -> Self {
         let mut ret = Self {
             queue: VecDeque::new(),
             _phantom: PhantomData::default(),
@@ -454,7 +454,7 @@ pub(crate) struct KeyTrieBfsIterMut<'a, T> {
 }
 
 impl<'a, T> KeyTrieBfsIterMut<'a, T> {
-    pub fn new(trie: &'a mut KeyTrie<T>) -> Self {
+    pub(crate) fn new(trie: &'a mut KeyTrie<T>) -> Self {
         let mut ret = Self {
             queue: VecDeque::new(),
             _phantom: PhantomData::default(),

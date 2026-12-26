@@ -37,7 +37,7 @@ use crate::{
     bio::{BlockIo, PageReadError, PageReadResult, WriteOptions},
     file::DbFile,
     uint::{InPgIdx, PgIdx},
-    util::{catch_unwind_anyhow, fs_block_size},
+    util::{alloc_aligned_buffer, catch_unwind_anyhow, fs_block_size},
 };
 
 pub const MIN_PAGE_SIZE: u64 = 4096; // smallest supported page size and most common filesystem block size
@@ -184,7 +184,7 @@ impl PoolGenericOpState {
 }
 
 impl GenericOpStateRef {
-    pub fn get(&self) -> &AtomicU32 {
+    pub(crate) fn get(&self) -> &AtomicU32 {
         match &self {
             GenericOpStateRef::Pool(pool) => &pool.fio.generic_op_states[pool.idx],
             GenericOpStateRef::Dynamic(arc) => &arc,
@@ -240,7 +240,7 @@ pub struct PoolBuf {
 }
 
 impl PoolBuf {
-    pub fn ptr(&self) -> *mut u8 {
+    pub(crate) fn ptr(&self) -> *mut u8 {
         self.fio.bufs[self.idx * self.fio.page_size as usize..].as_ptr() as *mut u8
     }
 }
@@ -1074,42 +1074,12 @@ impl IoLoop {
     }
 }
 
-pub fn choose_page_size(file: &File) -> Result<PgIdx> {
-    let fd = file.as_fd();
-    let fstatvfs = fstatvfs(fd)?;
-    let block_size = fstatvfs.f_bsize as u64;
-    if MIN_PAGE_SIZE % block_size == 0 || block_size % MIN_PAGE_SIZE == 0 {
-        Ok(cmp::max(block_size, MIN_PAGE_SIZE))
-    } else {
-        // realistically, there should be no linux filesytems that fail this check
-        Err(anyhow!("Unsupported filesystem block size: {}", block_size))
-    }
-}
-
-pub fn alloc_aligned_buffer(pages: usize, page_size: usize) -> Result<Pin<Box<[u8]>>> {
-    let size = pages * page_size;
-    let layout = Layout::from_size_align(size, page_size)
-        .map_err(|_| anyhow!("Invalid layout for buffer alignment"))?;
-
-    let ptr = unsafe { alloc(layout) };
-    if ptr.is_null() {
-        return Err(anyhow!("Failed to allocate aligned buffer"));
-    }
-
-    unsafe {
-        std::ptr::write_bytes(ptr, 0, size);
-    }
-
-    Ok(unsafe { Pin::from(Box::from_raw(std::slice::from_raw_parts_mut(ptr, size))) })
-}
-
 #[coverage(off)]
 #[cfg(test)]
 mod tests {
     use std::{
         fs,
         io::{Read, Write},
-        path::Path,
         time::{Duration, Instant},
     };
 
@@ -1126,13 +1096,6 @@ mod tests {
     };
 
     use super::*;
-
-    #[test]
-    fn test_choose_page_size() -> Result<()> {
-        let page_size = choose_page_size(&File::open(Path::new("/"))?)?;
-        println!("Auto picked size: {}", page_size);
-        Ok(())
-    }
 
     #[named]
     #[test]

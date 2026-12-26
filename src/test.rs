@@ -58,7 +58,7 @@ pub(crate) struct TmpDir {
 }
 
 impl TmpDir {
-    pub fn new(suffix: &str) -> Result<Self> {
+    pub(crate) fn new(suffix: &str) -> Result<Self> {
         let path = std::env::current_dir()?.join(format!(
             "tdat/{}_{}_{}",
             suffix,
@@ -72,11 +72,11 @@ impl TmpDir {
         Ok(Self { path })
     }
 
-    pub fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         &self.path
     }
 
-    pub fn path<P: AsRef<Path>>(&self, path: P) -> PathBuf {
+    pub(crate) fn path<P: AsRef<Path>>(&self, path: P) -> PathBuf {
         self.path.join(path)
     }
 
@@ -88,22 +88,22 @@ impl TmpDir {
         Db::new(self.fio_at(path)?).await
     }
 
-    pub fn file(&self) -> Result<DbFile> {
+    pub(crate) fn file(&self) -> Result<DbFile> {
         self.file_at(DEFAULT_FILE_PATH)
     }
 
-    pub fn file_at<P: AsRef<Path>>(&self, path: P) -> Result<DbFile> {
+    pub(crate) fn file_at<P: AsRef<Path>>(&self, path: P) -> Result<DbFile> {
         DbFile::open(
             self.path.join(path.as_ref()),
             OpenOption::OpenOrCreate(CreateOptions::default()),
         )
     }
 
-    pub fn file_raw(&self) -> Result<File> {
+    pub(crate) fn file_raw(&self) -> Result<File> {
         self.file_raw_at(DEFAULT_FILE_PATH)
     }
 
-    pub fn file_raw_at<P: AsRef<Path>>(&self, path: P) -> Result<File> {
+    pub(crate) fn file_raw_at<P: AsRef<Path>>(&self, path: P) -> Result<File> {
         Ok(OpenOptions::new()
             .read(true)
             .write(true)
@@ -111,19 +111,19 @@ impl TmpDir {
             .open(self.path.join(path.as_ref()))?)
     }
 
-    pub fn meta(&self) -> Result<MetaHandler> {
+    pub(crate) fn meta(&self) -> Result<MetaHandler> {
         self.meta_at(DEFAULT_FILE_PATH)
     }
 
-    pub fn meta_at<P: AsRef<Path>>(&self, path: P) -> Result<MetaHandler> {
+    pub(crate) fn meta_at<P: AsRef<Path>>(&self, path: P) -> Result<MetaHandler> {
         MetaHandler::from_file(&self.file_at(path)?)
     }
 
-    pub fn fio(&self) -> Result<BlockIoDefault> {
+    pub(crate) fn fio(&self) -> Result<BlockIoDefault> {
         self.fio_at(DEFAULT_FILE_PATH)
     }
 
-    pub fn fio_at<P: AsRef<Path>>(&self, path: P) -> Result<BlockIoDefault> {
+    pub(crate) fn fio_at<P: AsRef<Path>>(&self, path: P) -> Result<BlockIoDefault> {
         let file = self.file_at(path)?;
         let meta = file.probe_metadata()?;
         Ok(BlockIoRapidHash::new(
@@ -137,11 +137,11 @@ impl TmpDir {
         ))
     }
 
-    pub fn fio_and_meta(&self) -> Result<(BlockIoDefault, MetaHandler)> {
+    pub(crate) fn fio_and_meta(&self) -> Result<(BlockIoDefault, MetaHandler)> {
         self.bio_and_meta_at(DEFAULT_FILE_PATH)
     }
 
-    pub fn bio_and_meta_at<P: AsRef<Path>>(
+    pub(crate) fn bio_and_meta_at<P: AsRef<Path>>(
         &self,
         path: P,
     ) -> Result<(BlockIoDefault, MetaHandler)> {

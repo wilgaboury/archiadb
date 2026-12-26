@@ -20,7 +20,7 @@ pub enum LockType {
 }
 
 impl LockType {
-    pub fn is_compatible(&self, other: &Self) -> Option<Self> {
+    pub(crate) fn is_compatible(&self, other: &Self) -> Option<Self> {
         match (self, other) {
             (Self::Read, Self::Read) => Some(Self::Read),
             (Self::Read, Self::ReadChildWrite) => Some(Self::ReadChildWrite),
@@ -41,7 +41,7 @@ impl LockType {
         }
     }
 
-    pub fn inner_node_type(&self) -> Self {
+    pub(crate) fn inner_node_type(&self) -> Self {
         match self {
             Self::Read => Self::Read,
             Self::ReadChildWrite => Self::ReadChildWrite,
@@ -60,13 +60,13 @@ unsafe impl Send for Lock {}
 unsafe impl Sync for Lock {}
 
 impl Lock {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(LockInner::new())),
         }
     }
 
-    pub fn acquire(&self, lock_type: LockType) -> LockFuture {
+    pub(crate) fn acquire(&self, lock_type: LockType) -> LockFuture {
         LockFuture::new(self.clone(), lock_type)
     }
 }

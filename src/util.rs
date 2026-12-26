@@ -1,11 +1,14 @@
 use rapidhash::v3::rapidhash_v3;
 use rustix::fs::fstatvfs;
 use std::{
+    alloc::{Layout, alloc},
+    cmp,
     collections::BTreeSet,
     fs::File,
     os::fd::AsFd,
     panic,
     path::Path,
+    pin::Pin,
     slice,
     time::{Duration, Instant},
 };
@@ -282,6 +285,44 @@ pub(crate) fn corrupt_checksum(buf: &mut [u8]) {
     checksum.set(checksum.get() + 1);
 }
 
+pub(crate) fn choose_page_size(file: &File) -> Result<PgIdx> {
+    #[cfg(unix)]
+    {
+        let fd = file.as_fd();
+        let fstatvfs = fstatvfs(fd)?;
+        let block_size = fstatvfs.f_bsize as u64;
+        if MIN_PAGE_SIZE % block_size == 0 || block_size % MIN_PAGE_SIZE == 0 {
+            Ok(cmp::max(block_size, MIN_PAGE_SIZE))
+        } else {
+            // realistically, there should be no linux filesytems that fail this check
+            Err(anyhow!("Unsupported filesystem block size: {}", block_size))
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        // safe universal default
+        Ok(MIN_PAGE_SIZE)
+    }
+}
+
+pub(crate) fn alloc_aligned_buffer(pages: usize, page_size: usize) -> Result<Pin<Box<[u8]>>> {
+    let size = pages * page_size;
+    let layout = Layout::from_size_align(size, page_size)
+        .map_err(|_| anyhow!("Invalid layout for buffer alignment"))?;
+
+    let ptr = unsafe { alloc(layout) };
+    if ptr.is_null() {
+        return Err(anyhow!("Failed to allocate aligned buffer"));
+    }
+
+    unsafe {
+        std::ptr::write_bytes(ptr, 0, size);
+    }
+
+    Ok(unsafe { Pin::from(Box::from_raw(std::slice::from_raw_parts_mut(ptr, size))) })
+}
+
 #[coverage(off)]
 #[cfg(test)]
 mod tests {
@@ -545,6 +586,13 @@ mod tests {
             meta.version.set(0x1122334455);
         }
         assert_eq!(0x1122334455, btree_header_version(&pg));
+        Ok(())
+    }
+
+    #[test]
+    fn test_choose_page_size() -> Result<()> {
+        let page_size = choose_page_size(&File::open(Path::new("/"))?)?;
+        println!("Auto picked size: {}", page_size);
         Ok(())
     }
 }
