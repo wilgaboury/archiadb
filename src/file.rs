@@ -243,14 +243,17 @@ pub(crate) fn create_hidden_init_file<P: AsRef<Path>>(path: P) -> Result<(PathBu
         .as_ref()
         .file_name()
         .ok_or_else(|| anyhow!("database path must point to file"))?;
-    let mut new_name = OsString::from(".");
-    new_name.push(name);
-    new_name.push(".init_");
 
     let start = Instant::now();
     let mut i = 0;
+    let mut new_name = OsString::new();
     loop {
-        new_name.push(format!("{}", i));
+        new_name.clear();
+        new_name.push(".");
+        new_name.push(name);
+        new_name.push(".init_");
+        new_name.push(i.to_string());
+
         let open_path = path.as_ref().with_file_name(&new_name);
         if let Ok(file) = OpenOptions::new()
             .read(true)
@@ -274,9 +277,52 @@ pub(crate) fn create_hidden_init_file<P: AsRef<Path>>(path: P) -> Result<(PathBu
 #[coverage(off)]
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
+    use std::fs::OpenOptions;
 
-    fn test() -> Result<()> {
+    use anyhow::Result;
+    use function_name::named;
+
+    use crate::{
+        file::{CreateOptions, DbFile, OpenOption, create_hidden_init_file},
+        test::TmpDir,
+    };
+
+    #[named]
+    #[test]
+    fn hidden_init_file_check() -> Result<()> {
+        let tmp = TmpDir::new(function_name!())?;
+        let p = tmp.path("file");
+
+        let (p1, _f1) = create_hidden_init_file(&p)?;
+        let (p2, _f2) = create_hidden_init_file(&p)?;
+        let (p3, _f3) = create_hidden_init_file(&p)?;
+
+        assert_eq!(p1.file_name().unwrap(), ".file.init_0");
+        assert_eq!(p2.file_name().unwrap(), ".file.init_1");
+        assert_eq!(p3.file_name().unwrap(), ".file.init_2");
+
+        Ok(())
+    }
+
+    #[named]
+    #[test]
+    fn check_db_file_locking() -> Result<()> {
+        let tmp = TmpDir::new(function_name!())?;
+        let p = tmp.path("file");
+        let f = DbFile::open(&p, OpenOption::JustCreate(CreateOptions::default()))?;
+        let f0 = OpenOptions::new().read(true).create(false).open(&p)?;
+
+        assert!(f0.try_lock().is_err());
+        assert!(DbFile::open(&p, OpenOption::JustOpen).is_err());
+
+        drop(f);
+
+        assert!(f0.try_lock().is_ok());
+
+        drop(f0);
+
+        assert!(DbFile::open(&p, OpenOption::JustOpen).is_ok());
+
         Ok(())
     }
 }

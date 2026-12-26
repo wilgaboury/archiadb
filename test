@@ -2,6 +2,8 @@
 
 export RUST_BACKTRACE=1
 
+rm -rf ./tdat/*
+
 if [ -z "$1" ]; then
     # Running tests in parallel causes io_uring buffer registrations errors
     cargo test -- --test-threads=1
