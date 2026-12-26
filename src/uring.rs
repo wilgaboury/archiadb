@@ -1,16 +1,12 @@
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::{
-    alloc::{Layout, alloc},
     cmp,
     collections::VecDeque,
     ffi::c_void,
     fs::{File, OpenOptions},
     mem::MaybeUninit,
-    os::{
-        fd::{AsFd, AsRawFd},
-        unix::fs::OpenOptionsExt,
-    },
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     pin::Pin,
     sync::{
         Arc,
@@ -30,7 +26,6 @@ use libc::{
     _SC_PAGESIZE, O_DIRECT, RLIM_INFINITY, RLIMIT_MEMLOCK, getrlimit, iovec, rlimit, sysconf,
 };
 use parking_lot::Mutex;
-use rustix::fs::fstatvfs;
 use thiserror::Error;
 
 use crate::{
