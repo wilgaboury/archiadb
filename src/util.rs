@@ -16,12 +16,12 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 
 use crate::{
-    bio::{BlockIo, BlockIoDefault, PageReadResultExt},
     bnode::BNodeRootHeader,
     db::DbInner,
     key::{KeyPath, KeyPathBuf},
     key_path,
     meta::Meta,
+    pio::{PageIo, PageIoDefault, PageReadResultExt},
     uint::{InPgIdx, PgIdx, U64},
     uring::PageBuf,
 };
@@ -62,13 +62,13 @@ pub fn default_page_size<P: AsRef<Path>>(path: P) -> Result<u64> {
 pub(crate) type Checksum = u64;
 pub(crate) type ChecksumDisk = U64;
 
-pub(crate) fn update_checksum(buf: &mut [u8]) {
+pub(crate) fn update_checksum_rapidhash_v3(buf: &mut [u8]) {
     let len = buf.len();
     let checksum = rapidhash_v3(&buf[..len - size_of::<ChecksumDisk>()]);
     from_bytes_mut::<ChecksumDisk>(&mut buf[len - size_of::<ChecksumDisk>()..]).set(checksum);
 }
 
-pub(crate) fn has_valid_checksum(buf: &[u8]) -> bool {
+pub(crate) fn has_valid_checksum_rapidhash_v3(buf: &[u8]) -> bool {
     let len = buf.len();
     let disk_checksum = from_bytes::<ChecksumDisk>(&buf[len - size_of::<ChecksumDisk>()..]).get();
     let content_checksum = rapidhash_v3(&buf[..len - size_of::<ChecksumDisk>()]);
@@ -106,8 +106,8 @@ pub(crate) fn order_front_back<V, B: AsRef<[u8]>, F: Fn(&B) -> u64>(
     b2: B,
     version: F,
 ) -> Result<(V, B, V, B)> {
-    let pg1_checksum_valid = has_valid_checksum(&b1.as_ref());
-    let pg2_checksum_valid = has_valid_checksum(&b2.as_ref());
+    let pg1_checksum_valid = has_valid_checksum_rapidhash_v3(&b1.as_ref());
+    let pg2_checksum_valid = has_valid_checksum_rapidhash_v3(&b2.as_ref());
 
     if !pg1_checksum_valid && !pg2_checksum_valid {
         bail!("both invalid")
@@ -136,7 +136,7 @@ pub(crate) fn meta_header_version<P: AsRef<[u8]>>(pg: &P) -> u64 {
     root.version.get()
 }
 
-pub(crate) async fn read_root_w_retry<B: BlockIo>(
+pub(crate) async fn read_root_w_retry<B: PageIo>(
     db: &DbInner<B>,
     key: impl AsRef<KeyPath>,
     pg_idx1: PgIdx,
@@ -145,8 +145,8 @@ pub(crate) async fn read_root_w_retry<B: BlockIo>(
 ) -> Result<(PgIdx, B::Buf, PgIdx, B::Buf)> {
     let start = Instant::now();
     loop {
-        let pg1 = db.bio.read(pg_idx1).await.unchecked()?;
-        let pg2 = db.bio.read(pg_idx2).await.unchecked()?;
+        let pg1 = db.pio.read(pg_idx1).await.unchecked()?;
+        let pg2 = db.pio.read(pg_idx2).await.unchecked()?;
         if let Ok(ret) = order_front_back(pg_idx1, pg1, pg_idx2, pg2, btree_header_version) {
             return Ok(ret);
         }
@@ -158,8 +158,8 @@ pub(crate) async fn read_root_w_retry<B: BlockIo>(
 
     let carc = db.write_locks.get(key.as_ref().to_owned());
     let _gaurd = carc.lock().await;
-    let pg1 = db.bio.read(pg_idx1).await.unchecked()?;
-    let pg2 = db.bio.read(pg_idx2).await.unchecked()?;
+    let pg1 = db.pio.read(pg_idx1).await.unchecked()?;
+    let pg2 = db.pio.read(pg_idx2).await.unchecked()?;
     order_front_back(pg_idx1, pg1, pg_idx2, pg2, btree_header_version)
 }
 
@@ -178,7 +178,7 @@ impl FrontBack {
     }
 
     pub(crate) async fn from_roots(
-        fio: &BlockIoDefault,
+        fio: &PageIoDefault,
         pg_idx_1: PgIdx,
         pg_idx_2: PgIdx,
     ) -> Result<(FrontBack, PageBuf)> {
@@ -336,8 +336,8 @@ mod tests {
     };
 
     use crate::{
-        bio::{BlockIo, WriteOptions},
         key_path,
+        pio::{PageIo, WriteOptions},
         test::TmpDir,
     };
 
@@ -400,13 +400,13 @@ mod tests {
     #[test]
     fn checksum() {
         let mut content: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert!(!has_valid_checksum(&content));
-        update_checksum(&mut content);
-        assert!(has_valid_checksum(&content));
+        assert!(!has_valid_checksum_rapidhash_v3(&content));
+        update_checksum_rapidhash_v3(&mut content);
+        assert!(has_valid_checksum_rapidhash_v3(&content));
         corrupt_checksum(&mut content);
-        assert!(!has_valid_checksum(&content));
-        update_checksum(&mut content);
-        assert!(has_valid_checksum(&content));
+        assert!(!has_valid_checksum_rapidhash_v3(&content));
+        update_checksum_rapidhash_v3(&mut content);
+        assert!(has_valid_checksum_rapidhash_v3(&content));
     }
 
     #[test]
@@ -431,27 +431,27 @@ mod tests {
         let tmp = TmpDir::new(function_name!())?;
         let db = tmp.db().await?;
 
-        let mut buf: PageBuf = db.inner.bio.read(2).await?;
+        let mut buf: PageBuf = db.inner.pio.read(2).await?;
         corrupt_checksum(buf.as_mut());
         db.inner
-            .bio
+            .pio
             .write_with_options(
                 2,
                 buf,
                 &WriteOptions::builder().update_checksum(false).build(),
             )
             .await?;
-        let mut buf: PageBuf = db.inner.bio.read(3).await?;
+        let mut buf: PageBuf = db.inner.pio.read(3).await?;
         corrupt_checksum(buf.as_mut());
         db.inner
-            .bio
+            .pio
             .write_with_options(
                 3,
                 buf,
                 &WriteOptions::builder().update_checksum(false).build(),
             )
             .await?;
-        db.inner.bio.sync().await?;
+        db.inner.pio.sync().await?;
 
         let db2 = db.clone();
         let task: JoinHandle<Result<()>> = tokio::spawn(async move {
@@ -468,8 +468,8 @@ mod tests {
 
         assert!(!task.is_finished());
 
-        let buf: PageBuf = db.inner.bio.read(3).await.unchecked()?;
-        db.inner.bio.write(3, buf).await?;
+        let buf: PageBuf = db.inner.pio.read(3).await.unchecked()?;
+        db.inner.pio.write(3, buf).await?;
 
         task.await??;
 
@@ -482,10 +482,10 @@ mod tests {
         let tmp = TmpDir::new(function_name!())?;
         let db = tmp.db().await?;
 
-        let mut buf: PageBuf = db.inner.bio.read(2).await?;
+        let mut buf: PageBuf = db.inner.pio.read(2).await?;
         corrupt_checksum(buf.as_mut());
         db.inner
-            .bio
+            .pio
             .write_with_options(
                 2,
                 buf,
@@ -493,10 +493,10 @@ mod tests {
             )
             .await?;
 
-        let mut buf: PageBuf = db.inner.bio.read(3).await?;
+        let mut buf: PageBuf = db.inner.pio.read(3).await?;
         corrupt_checksum(buf.as_mut());
         db.inner
-            .bio
+            .pio
             .write_with_options(
                 3,
                 buf,
@@ -504,7 +504,7 @@ mod tests {
             )
             .await?;
 
-        db.inner.bio.sync().await?;
+        db.inner.pio.sync().await?;
 
         let carc = db.inner.write_locks.get(key_path![].to_owned());
         let gaurd = carc.lock().await;
@@ -526,9 +526,9 @@ mod tests {
 
         assert!(!task.is_finished());
 
-        let buf: PageBuf = db.inner.bio.read(2).await.unchecked()?;
-        db.inner.bio.write(2, buf).await?;
-        db.inner.bio.sync().await?;
+        let buf: PageBuf = db.inner.pio.read(2).await.unchecked()?;
+        db.inner.pio.write(2, buf).await?;
+        db.inner.pio.sync().await?;
 
         drop(gaurd);
 
@@ -578,7 +578,7 @@ mod tests {
     #[tokio::test]
     async fn check_header_version_getter() -> Result<()> {
         let tmp = TmpDir::new(function_name!())?;
-        let (fio, _meta) = tmp.bio_and_meta_at("db")?;
+        let (fio, _meta) = tmp.pio_and_meta_at("db")?;
         let mut pg = fio.buf();
         {
             let meta = from_bytes_mut::<BNodeRootHeader>(pg.as_mut());

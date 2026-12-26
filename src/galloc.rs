@@ -2,10 +2,10 @@ use anyhow::Result;
 use tokio::sync::Mutex;
 
 use crate::{
-    bio::{BlockIo, PageReadResultExt, WriteOptions},
     bnode::BNodeRootHeader,
     lalloc::Arena,
     meta::MetaHandler,
+    pio::{PageIo, PageReadResultExt, WriteOptions},
     uint::PgIdx,
     util::{FrontBack, from_bytes_mut},
 };
@@ -23,22 +23,22 @@ impl Galloc {
     }
 }
 
-pub(crate) struct GallocCtx<'a, B: BlockIo> {
+pub(crate) struct GallocCtx<'a, B: PageIo> {
     pub(crate) galloc: &'a Galloc,
     pub(crate) meta: &'a MetaHandler,
-    pub(crate) bio: &'a B,
+    pub(crate) pio: &'a B,
     pub(crate) fb: &'a mut FrontBack,
     pub(crate) root_buf: &'a mut [u8],
 }
 
-pub(crate) async fn galloc<'a, B: BlockIo>(ctx: GallocCtx<'a, B>, len: PgIdx) -> Result<Arena> {
+pub(crate) async fn galloc<'a, B: PageIo>(ctx: GallocCtx<'a, B>, len: PgIdx) -> Result<Arena> {
     let _gaurd = ctx.galloc.lock.lock().await;
-    galloc_no_lock(ctx.meta, ctx.bio, ctx.fb, ctx.root_buf, len).await
+    galloc_no_lock(ctx.meta, ctx.pio, ctx.fb, ctx.root_buf, len).await
 }
 
-pub(crate) async fn galloc_no_lock<B: BlockIo>(
+pub(crate) async fn galloc_no_lock<B: PageIo>(
     meta: &MetaHandler,
-    bio: &B,
+    pio: &B,
     fb: &mut FrontBack,
     root_buf: &mut [u8],
     len: PgIdx,
@@ -47,9 +47,9 @@ pub(crate) async fn galloc_no_lock<B: BlockIo>(
     let start = meta.len();
     let flen = meta.len() + len;
 
-    bio.alloc(flen).await?;
+    pio.alloc(flen).await?;
 
-    meta.mutate_async(bio, |meta| {
+    meta.mutate_async(pio, |meta| {
         meta.galloc_fidx.set(fb.front());
         meta.galloc_bidx.set(fb.back());
         meta.galloc_len.set(len);
@@ -60,14 +60,14 @@ pub(crate) async fn galloc_no_lock<B: BlockIo>(
     btree.arena.start.set(start);
     btree.arena.len.set(len);
     btree.arena.next.set(0);
-    let mut tmp_buf = bio.buf();
+    let mut tmp_buf = pio.buf();
     tmp_buf.as_mut().copy_from_slice(root_buf.as_ref());
-    bio.write_with_options(fb.back(), tmp_buf, &WriteOptions::overwrite())
+    pio.write_with_options(fb.back(), tmp_buf, &WriteOptions::overwrite())
         .await?;
     fb.flip();
-    bio.sync().await?;
+    pio.sync().await?;
 
-    meta.mutate_async(bio, |meta| {
+    meta.mutate_async(pio, |meta| {
         meta.len.set(flen);
         meta.galloc_fidx.set(0);
         meta.galloc_bidx.set(0);
@@ -78,7 +78,7 @@ pub(crate) async fn galloc_no_lock<B: BlockIo>(
     Ok(Arena::new(start, len))
 }
 
-pub(crate) async fn galloc_recover<B: BlockIo>(meta: &MetaHandler, bio: &B) -> Result<()> {
+pub(crate) async fn galloc_recover<B: PageIo>(meta: &MetaHandler, pio: &B) -> Result<()> {
     let (front_idx, back_idx, alen) = meta
         .access_async(|meta| {
             (
@@ -89,10 +89,10 @@ pub(crate) async fn galloc_recover<B: BlockIo>(meta: &MetaHandler, bio: &B) -> R
         })
         .await;
     if front_idx != 0 && back_idx != 0 {
-        let mut root_buf = bio.read(front_idx).await.checked()?;
+        let mut root_buf = pio.read(front_idx).await.checked()?;
         galloc_no_lock(
             meta,
-            bio,
+            pio,
             &mut FrontBack::new(front_idx, back_idx),
             root_buf.as_mut(),
             alen,
@@ -111,7 +111,7 @@ mod tests {
 
     use super::*;
 
-    impl<B: BlockIo> DbInner<B> {
+    impl<B: PageIo> DbInner<B> {
         pub(crate) fn to_galloc_ctx<'a>(
             &'a self,
             fb: &'a mut FrontBack,
@@ -120,7 +120,7 @@ mod tests {
             GallocCtx {
                 galloc: &self.galloc,
                 meta: &self.meta,
-                bio: &self.bio,
+                pio: &self.pio,
                 fb,
                 root_buf,
             }
@@ -133,8 +133,8 @@ mod tests {
         let tmp = TmpDir::new(function_name!()).unwrap();
         let db = tmp.db().await?;
 
-        let mut fb = FrontBack::from_roots(&db.inner.bio, 2, 3).await?.0;
-        let mut root_buf = db.inner.bio.read(2).await?;
+        let mut fb = FrontBack::from_roots(&db.inner.pio, 2, 3).await?.0;
+        let mut root_buf = db.inner.pio.read(2).await?;
         let ctx = db.inner.to_galloc_ctx(&mut fb, root_buf.as_mut());
 
         assert_eq!(4, db.inner.meta.len());
@@ -142,7 +142,7 @@ mod tests {
         galloc(ctx, 4).await?;
         assert_eq!(8, db.inner.meta.len());
 
-        let buf = db.inner.bio.read(3).await?;
+        let buf = db.inner.pio.read(3).await?;
         let root = from_bytes::<BNodeRootHeader>(&buf.as_ref());
         assert_eq!(4, root.arena.start.get());
         assert_eq!(4, root.arena.len.get());
@@ -174,7 +174,7 @@ mod tests {
         }
 
         let db = tmp.db().await?;
-        let buf = db.inner.bio.read(3).await?;
+        let buf = db.inner.pio.read(3).await?;
         let root = from_bytes::<BNodeRootHeader>(buf.as_ref());
         assert_eq!(4, root.arena.start.get());
         assert_eq!(4, root.arena.len.get());

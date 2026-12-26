@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
-    bio::{BlockIo, PageReadResultExt, WriteOptions},
     bll,
     bnode::{BNodeRootHeader, LeafValue},
     btree::{self, BTreeGetResult, UpsertValue},
@@ -18,6 +17,7 @@ use crate::{
     lalloc::{Lalloc, LallocCtx, write_fl_and_reset},
     lock::{Lock, LockGuard, LockType},
     meta::MetaHandler,
+    pio::{PageIo, PageReadResultExt, WriteOptions},
     trie::{KeyTrie, KeyTrieNode},
     uint::PgIdx,
     util::{
@@ -38,34 +38,34 @@ pub(crate) enum PageKind {
 }
 
 #[derive(Debug, Clone)]
-pub struct Db<B: BlockIo> {
+pub struct Db<B: PageIo> {
     pub(crate) inner: Arc<DbInner<B>>,
 }
 
 #[derive(Debug)]
-pub(crate) struct DbInner<B: BlockIo> {
+pub(crate) struct DbInner<B: PageIo> {
     pub(crate) meta: MetaHandler,
-    pub(crate) bio: B,
+    pub(crate) pio: B,
     pub(crate) galloc: Galloc,
     pub(crate) defer: Defer,
     pub(crate) read_locks: Karc<KeyPathBuf, Lock>,
     pub(crate) write_locks: Karc<KeyPathBuf, Mutex<()>>,
 }
 
-impl<B: BlockIo> Db<B> {
-    pub async fn new(bio: B) -> Result<Self> {
-        let meta = MetaHandler::from_bio(&bio).await?;
+impl<B: PageIo> Db<B> {
+    pub async fn new(pio: B) -> Result<Self> {
+        let meta = MetaHandler::from_pio(&pio).await?;
 
-        galloc_recover(&meta, &bio).await?;
+        galloc_recover(&meta, &pio).await?;
 
         if meta.len() == 2 {
-            init_db_root(&meta, &bio).await?;
+            init_db_root(&meta, &pio).await?;
         }
 
         Ok(Self {
             inner: Arc::new(DbInner {
                 meta,
-                bio,
+                pio,
                 galloc: Galloc::new(),
                 defer: Defer::new(),
                 read_locks: Karc::new(Box::new(|| Lock::new())),
@@ -92,21 +92,21 @@ impl<B: BlockIo> Db<B> {
     }
 }
 
-pub(crate) async fn init_db_root<B: BlockIo>(meta: &MetaHandler, bio: &B) -> Result<()> {
+pub(crate) async fn init_db_root<B: PageIo>(meta: &MetaHandler, pio: &B) -> Result<()> {
     let front_idx = 2;
     let back_idx = 3;
-    bio.alloc(4).await?;
+    pio.alloc(4).await?;
 
-    let mut front = bio.buf();
-    let mut back = bio.buf();
+    let mut front = pio.buf();
+    let mut back = pio.buf();
     from_bytes_mut::<BNodeRootHeader>(front.as_mut()).init();
     from_bytes_mut::<BNodeRootHeader>(back.as_mut()).init();
-    bio.write(front_idx, front).await?;
-    bio.write(back_idx, back).await?;
+    pio.write(front_idx, front).await?;
+    pio.write(back_idx, back).await?;
 
-    bio.sync().await?;
+    pio.sync().await?;
 
-    meta.mutate_async(bio, |meta| {
+    meta.mutate_async(pio, |meta| {
         meta.len.set(4);
     })
     .await?;
@@ -114,12 +114,12 @@ pub(crate) async fn init_db_root<B: BlockIo>(meta: &MetaHandler, bio: &B) -> Res
     Ok(())
 }
 
-pub struct TxnBuilder<'a, B: BlockIo> {
+pub struct TxnBuilder<'a, B: PageIo> {
     db: &'a DbInner<B>,
     ops: KeyTrie<LockType>,
 }
 
-impl<'a, B: BlockIo> TxnBuilder<'a, B> {
+impl<'a, B: PageIo> TxnBuilder<'a, B> {
     pub fn read(mut self, path: &KeyPath) -> Result<Self> {
         self.ops.insert_lock(path, LockType::Read)?;
         Ok(self)
@@ -149,23 +149,23 @@ impl<'a, B: BlockIo> TxnBuilder<'a, B> {
             defer_guard,
             guards,
             ops: self.ops,
-            flux: Flux::new(self.db.bio.clone()),
+            flux: Flux::new(self.db.pio.clone()),
             roots: KeyTrie::new(),
         }
     }
 }
 
-pub(crate) enum TxnRoot<B: BlockIo> {
+pub(crate) enum TxnRoot<B: PageIo> {
     Cache(TxnCacheRoot<B>),
     Mut(TxnMutRoot<B>),
     New(TxnNewRoot<B>),
 }
 
-pub(crate) struct TxnCacheRoot<B: BlockIo> {
+pub(crate) struct TxnCacheRoot<B: PageIo> {
     buf: B::Buf,
 }
 
-pub(crate) struct TxnMutRoot<B: BlockIo> {
+pub(crate) struct TxnMutRoot<B: PageIo> {
     buf: B::Buf,
     lalloc: TxnMutRootLalloc,
 }
@@ -178,12 +178,12 @@ pub(crate) struct TxnMutRootLalloc {
     pub(crate) dirty: bool,
 }
 
-pub(crate) struct TxnNewRoot<B: BlockIo> {
+pub(crate) struct TxnNewRoot<B: PageIo> {
     pub(crate) idxs: (PgIdx, PgIdx),
     pub(crate) buf: FluxBufMut<B>,
 }
 
-impl<B: BlockIo> TxnRoot<B> {
+impl<B: PageIo> TxnRoot<B> {
     pub(crate) fn as_ref(&self) -> &[u8] {
         match self {
             TxnRoot::Cache(root) => root.buf.as_ref(),
@@ -223,7 +223,7 @@ impl<'a> WriteValue<'a> {
     }
 }
 
-pub struct Txn<'a, B: BlockIo> {
+pub struct Txn<'a, B: PageIo> {
     pub(crate) db: &'a DbInner<B>,
     pub(crate) defer_guard: DeferGuard<'a>,
     pub(crate) guards: LockVec<LockGuard>,
@@ -237,7 +237,7 @@ pub enum Either<T1, T2> {
     That(T2),
 }
 
-impl<'a, B: BlockIo> Txn<'a, B> {
+impl<'a, B: PageIo> Txn<'a, B> {
     pub(crate) fn to_lalloc_ctx<'b>(
         &'b mut self,
         root: &'b mut TxnMutRootLalloc,
@@ -245,7 +245,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         LallocCtx {
             galloc: &self.db.galloc,
             meta: &self.db.meta,
-            bio: &self.db.bio,
+            pio: &self.db.pio,
             defer_guard: &mut self.defer_guard,
             root,
         }
@@ -259,7 +259,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             LallocCtx {
                 galloc: &self.db.galloc,
                 meta: &self.db.meta,
-                bio: &self.db.bio,
+                pio: &self.db.pio,
                 defer_guard: &mut self.defer_guard,
                 root,
             },
@@ -507,7 +507,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             &mut LallocCtx {
                 galloc: &self.db.galloc,
                 meta: &self.db.meta,
-                bio: &self.db.bio,
+                pio: &self.db.pio,
                 defer_guard: &mut self.defer_guard,
                 root: lalloc,
             },
@@ -574,10 +574,10 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             self.upsert_dirty_to_lca(&dirty_keys).await?;
 
             self.flux.flush_and_clear().await?;
-            self.db.bio.sync().await?;
+            self.db.pio.sync().await?;
 
             self.write_root(lca).await?;
-            self.db.bio.sync().await?
+            self.db.pio.sync().await?
         }
 
         self.defer_guard.flush();
@@ -607,7 +607,7 @@ impl<'a, B: BlockIo> Txn<'a, B> {
         }
 
         self.db
-            .bio
+            .pio
             .write_with_options(lalloc.fb.back(), buf, &WriteOptions::overwrite())
             .await?;
 
@@ -642,8 +642,8 @@ impl<'a, B: BlockIo> Txn<'a, B> {
             key_buf.push(key);
         }
 
-        let b1 = self.db.bio.read(pg1).await.unchecked()?;
-        let b2 = self.db.bio.read(pg2).await.unchecked()?;
+        let b1 = self.db.pio.read(pg1).await.unchecked()?;
+        let b2 = self.db.pio.read(pg2).await.unchecked()?;
         let (front, buf, back, _) = order_front_back(pg1, b1, pg2, b2, btree_header_version)?;
         let lalloc = Lalloc::from(buf.as_ref());
         let mut lalloc_buf = buf.as_ref().to_vec().into_boxed_slice();
@@ -677,7 +677,7 @@ mod tests {
         meta::{MAGIC, MagicType},
         test::TmpDir,
         uint::InPgIdx,
-        util::update_checksum,
+        util::update_checksum_rapidhash_v3,
     };
 
     use function_name::named;
@@ -695,7 +695,7 @@ mod tests {
 
             let bad_magic = MagicType::to_le_bytes(MAGIC + 1);
             buf[0..size_of::<MagicType>()].copy_from_slice(&bad_magic);
-            update_checksum(&mut buf);
+            update_checksum_rapidhash_v3(&mut buf);
 
             file.seek(SeekFrom::Start((loc * page_size) as u64))?;
             file.write_all(&buf)?;
@@ -705,7 +705,7 @@ mod tests {
 
         let tmp = TmpDir::new(function_name!()).unwrap();
         let db = tmp.db().await?;
-        let page_size = db.inner.bio.page_size();
+        let page_size = db.inner.pio.page_size();
         db.try_close()?;
 
         corrput_magic(page_size, &mut tmp.file_raw()?, 0)?;

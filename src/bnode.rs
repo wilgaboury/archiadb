@@ -2,12 +2,12 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    bio::BlockIo,
     bll,
     btree::BTreeGetResult,
     const_assert,
     flux::Flux,
     lalloc::{Arena, LallocCtx},
+    pio::PageIo,
     uint::{InPgIdx, InPgIdxDisk, PgIdx, PgIdxDisk, U24, U64},
     uring::MIN_PAGE_SIZE,
     util::{ChecksumDisk, from_bytes, from_bytes_mut},
@@ -545,7 +545,7 @@ pub(crate) enum LeafValue<'a> {
     Value(&'a [u8]),
 }
 
-pub(crate) async fn encode_value<'v, 'a, 'b, B: BlockIo>(
+pub(crate) async fn encode_value<'v, 'a, 'b, B: PageIo>(
     value: LeafValue<'v>,
     ctx: &mut LallocCtx<'a, 'b, B>,
     flux: &mut Flux<B>,

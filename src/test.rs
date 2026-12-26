@@ -11,7 +11,6 @@ use anyhow::Result;
 use rand::{Rng, RngCore};
 
 use crate::{
-    bio::{BlockIo, BlockIoDefault, BlockIoRapidHash, PageReadResultExt},
     bnode::BNodeRootHeader,
     db::{Db, TxnMutRootLalloc},
     defer::{Defer, DeferGuard},
@@ -20,9 +19,10 @@ use crate::{
     galloc::Galloc,
     lalloc::{Arena, LallocCtx, write_fl_and_reset},
     meta::{Meta, MetaHandler},
+    pio::{PageIo, PageIoDefault, PageIoRapidHashV3, PageReadResultExt},
     replicate::Replicas,
     uint::PgIdx,
-    uring::BlockIoUring,
+    uring::PageIoUring,
     util::{FrontBack, from_bytes, from_bytes_mut, meta_header_version, order_front_back},
     visit::{PageVisitData, visit_pages_btree_root},
 };
@@ -80,11 +80,11 @@ impl TmpDir {
         self.path.join(path)
     }
 
-    pub async fn db(&self) -> Result<Db<BlockIoDefault>> {
+    pub async fn db(&self) -> Result<Db<PageIoDefault>> {
         self.db_at(DEFAULT_FILE_PATH).await
     }
 
-    pub async fn db_at<P: AsRef<Path>>(&self, path: P) -> Result<Db<BlockIoDefault>> {
+    pub async fn db_at<P: AsRef<Path>>(&self, path: P) -> Result<Db<PageIoDefault>> {
         Db::new(self.fio_at(path)?).await
     }
 
@@ -119,15 +119,15 @@ impl TmpDir {
         MetaHandler::from_file(&self.file_at(path)?)
     }
 
-    pub(crate) fn fio(&self) -> Result<BlockIoDefault> {
+    pub(crate) fn fio(&self) -> Result<PageIoDefault> {
         self.fio_at(DEFAULT_FILE_PATH)
     }
 
-    pub(crate) fn fio_at<P: AsRef<Path>>(&self, path: P) -> Result<BlockIoDefault> {
+    pub(crate) fn fio_at<P: AsRef<Path>>(&self, path: P) -> Result<PageIoDefault> {
         let file = self.file_at(path)?;
         let meta = file.probe_metadata()?;
-        Ok(BlockIoRapidHash::new(
-            BlockIoUring::builder()
+        Ok(PageIoRapidHashV3::new(
+            PageIoUring::builder()
                 .file(Arc::new(file))
                 .page_size(meta.page_size)
                 .sq(2)
@@ -137,19 +137,19 @@ impl TmpDir {
         ))
     }
 
-    pub(crate) fn fio_and_meta(&self) -> Result<(BlockIoDefault, MetaHandler)> {
-        self.bio_and_meta_at(DEFAULT_FILE_PATH)
+    pub(crate) fn fio_and_meta(&self) -> Result<(PageIoDefault, MetaHandler)> {
+        self.pio_and_meta_at(DEFAULT_FILE_PATH)
     }
 
-    pub(crate) fn bio_and_meta_at<P: AsRef<Path>>(
+    pub(crate) fn pio_and_meta_at<P: AsRef<Path>>(
         &self,
         path: P,
-    ) -> Result<(BlockIoDefault, MetaHandler)> {
+    ) -> Result<(PageIoDefault, MetaHandler)> {
         let file = self.file_at(path)?;
         let meta = MetaHandler::from_file(&file)?;
         Ok((
-            BlockIoRapidHash::new(
-                BlockIoUring::builder()
+            PageIoRapidHashV3::new(
+                PageIoUring::builder()
                     .file(Arc::new(file))
                     .page_size(meta.page_size())
                     .sq(2)
@@ -168,32 +168,32 @@ impl Drop for TmpDir {
     }
 }
 
-pub(crate) struct TestLallocCtx<'d, B: BlockIo> {
+pub(crate) struct TestLallocCtx<'d, B: PageIo> {
     pub(crate) galloc: Galloc,
     pub(crate) meta: MetaHandler,
-    pub(crate) bio: B,
+    pub(crate) pio: B,
     pub(crate) defer_guard: DeferGuard<'d>,
     pub(crate) root: TxnMutRootLalloc,
 }
 
-impl<'d, B: BlockIo> TestLallocCtx<'d, B> {
+impl<'d, B: PageIo> TestLallocCtx<'d, B> {
     pub(crate) fn ctx(&mut self) -> LallocCtx<'_, 'd, B> {
         LallocCtx {
             galloc: &mut self.galloc,
             meta: &self.meta,
-            bio: &self.bio,
+            pio: &self.pio,
             defer_guard: &mut self.defer_guard,
             root: &mut self.root,
         }
     }
 }
 
-pub(crate) async fn init_basic_mem_db<'a, B: BlockIo>(
-    bio: &B,
+pub(crate) async fn init_basic_mem_db<'a, B: PageIo>(
+    pio: &B,
     len: PgIdx,
     defer: &'a Defer,
 ) -> Result<TestLallocCtx<'a, B>> {
-    bio.alloc(4 + len).await?;
+    pio.alloc(4 + len).await?;
     let arena = if len > 0 {
         Arena::new(4, len)
     } else {
@@ -201,46 +201,46 @@ pub(crate) async fn init_basic_mem_db<'a, B: BlockIo>(
     };
 
     {
-        let mut buf1 = bio.buf();
+        let mut buf1 = pio.buf();
         let meta1 = from_bytes_mut::<Meta>(buf1.as_mut());
-        meta1.init(bio.page_size(), Replicas::ONE, 1);
+        meta1.init(pio.page_size(), Replicas::ONE, 1);
         meta1.len.set(4 + len);
-        bio.write(0, buf1).await?;
+        pio.write(0, buf1).await?;
 
-        let mut buf2 = bio.buf();
+        let mut buf2 = pio.buf();
         let meta2 = from_bytes_mut::<Meta>(buf2.as_mut());
-        meta2.init(bio.page_size(), Replicas::ONE, 1);
+        meta2.init(pio.page_size(), Replicas::ONE, 1);
         meta2.len.set(4 + len);
-        bio.write(1, buf2).await?;
+        pio.write(1, buf2).await?;
     }
 
     {
-        let mut buf1 = bio.buf();
+        let mut buf1 = pio.buf();
         let header1 = from_bytes_mut::<BNodeRootHeader>(buf1.as_mut());
         header1.init();
         header1.arena.from(&arena);
-        bio.write(2, buf1).await?;
+        pio.write(2, buf1).await?;
 
-        let mut buf2 = bio.buf();
+        let mut buf2 = pio.buf();
         let header2 = from_bytes_mut::<BNodeRootHeader>(buf2.as_mut());
         header2.init();
         header2.arena.from(&arena);
-        bio.write(3, buf2).await?;
+        pio.write(3, buf2).await?;
     }
 
-    let root_buf = bio.read(2).await.checked()?;
+    let root_buf = pio.read(2).await.checked()?;
 
     Ok(TestLallocCtx {
         galloc: Galloc::new(),
-        meta: MetaHandler::from_bio(bio).await?,
-        bio: bio.clone(),
+        meta: MetaHandler::from_pio(pio).await?,
+        pio: pio.clone(),
         defer_guard: defer.begin(),
         root: TxnMutRootLalloc::new(FrontBack::new(2, 3), root_buf.as_ref()),
     })
 }
 
-pub(crate) async fn validate_reachability_db<B: BlockIo>(bio: &B) -> Result<()> {
-    let reach = analyze_page_reachability(bio).await?;
+pub(crate) async fn validate_reachability_db<B: PageIo>(pio: &B) -> Result<()> {
+    let reach = analyze_page_reachability(pio).await?;
 
     let reachable = reach
         .used
@@ -287,11 +287,11 @@ impl PageReachability {
     }
 }
 
-pub(crate) async fn analyze_page_reachability<B: BlockIo>(bio: &B) -> Result<PageReachability> {
+pub(crate) async fn analyze_page_reachability<B: PageIo>(pio: &B) -> Result<PageReachability> {
     let mut reach = PageReachability::new();
 
-    let m1 = bio.read(0).await.checked()?;
-    let m2 = bio.read(1).await.checked()?;
+    let m1 = pio.read(0).await.checked()?;
+    let m2 = pio.read(1).await.checked()?;
     let (_, meta_buf, _, _) = order_front_back((), m1, (), m2, meta_header_version)?;
 
     reach.used.insert(0);
@@ -300,13 +300,13 @@ pub(crate) async fn analyze_page_reachability<B: BlockIo>(bio: &B) -> Result<Pag
     let meta = from_bytes::<Meta>(meta_buf.as_ref());
     reach.len = meta.len.get();
 
-    analyze_reachability_btree_root(bio, 2, 3, &mut reach).await?;
+    analyze_reachability_btree_root(pio, 2, 3, &mut reach).await?;
 
     Ok(reach)
 }
 
-pub(crate) async fn analyze_reachability_btree_root<B: BlockIo>(
-    bio: &B,
+pub(crate) async fn analyze_reachability_btree_root<B: PageIo>(
+    pio: &B,
     root_idx_1: PgIdx,
     root_idx_2: PgIdx,
     reach: &mut PageReachability,
@@ -315,7 +315,7 @@ pub(crate) async fn analyze_reachability_btree_root<B: BlockIo>(
         root_idx_1,
         root_idx_2,
         &mut (),
-        &mut async |idx, _| bio.read(idx).await.checked(),
+        &mut async |idx, _| pio.read(idx).await.checked(),
         &mut |data, _| match data {
             PageVisitData::Full { idx, .. } => {
                 reach.used.insert(idx);
@@ -340,7 +340,7 @@ pub(crate) fn shuffle<T, R: RngCore>(vec: &mut [T], rng: &mut R) {
 }
 
 // flushing operations are not safely ordered, for testing only
-pub(crate) async fn commit_btree_root_w_lalloc<'a, 'd, B: BlockIo>(
+pub(crate) async fn commit_btree_root_w_lalloc<'a, 'd, B: PageIo>(
     root: &mut [u8],
     ctx: &mut LallocCtx<'a, 'd, B>,
     flux: &mut Flux<B>,
@@ -358,7 +358,7 @@ pub(crate) async fn commit_btree_root_w_lalloc<'a, 'd, B: BlockIo>(
         buf.as_mut().copy_from_slice(root);
     }
     flux.flush_and_clear().await?;
-    flux.bio.sync().await?;
+    flux.pio.sync().await?;
     ctx.root.fb.flip();
     ctx.root.buf.copy_from_slice(root);
 

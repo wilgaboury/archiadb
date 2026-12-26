@@ -6,13 +6,13 @@ use parking_lot::Mutex;
 use thiserror::Error;
 
 use crate::{
-    bio::PageReadError::Check,
+    pio::PageReadError::Check,
     uint::{InPgIdx, PgIdx},
-    uring::BlockIoUring,
-    util::{has_valid_checksum, update_checksum},
+    uring::PageIoUring,
+    util::{has_valid_checksum_rapidhash_v3, update_checksum_rapidhash_v3},
 };
 
-pub(crate) type BlockIoDefault = BlockIoRapidHash<BlockIoUring>;
+pub(crate) type PageIoDefault = PageIoRapidHashV3<PageIoUring>;
 
 #[derive(Error, Debug)]
 pub enum PageReadError<Buf> {
@@ -75,7 +75,7 @@ impl WriteOptions {
     }
 }
 
-pub trait BlockIo: Clone + Send + Sync {
+pub trait PageIo: Clone + Send + Sync {
     type Buf: AsMut<[u8]> + AsRef<[u8]> + Send + Debug;
 
     fn page_size(&self) -> InPgIdx;
@@ -98,12 +98,12 @@ pub trait BlockIo: Clone + Send + Sync {
 }
 
 #[derive(Clone)]
-pub(crate) struct BlockIoMemory {
+pub(crate) struct PageIoMemory {
     data: Arc<Mutex<Vec<u8>>>,
     page_size: InPgIdx,
 }
 
-impl BlockIoMemory {
+impl PageIoMemory {
     pub(crate) fn new(page_size: InPgIdx) -> Self {
         Self {
             data: Arc::new(Mutex::new(Vec::new())),
@@ -112,7 +112,7 @@ impl BlockIoMemory {
     }
 }
 
-impl BlockIo for BlockIoMemory {
+impl PageIo for PageIoMemory {
     type Buf = Vec<u8>;
 
     fn page_size(&self) -> InPgIdx {
@@ -165,17 +165,17 @@ impl BlockIo for BlockIoMemory {
 }
 
 #[derive(Debug)]
-pub(crate) struct BlockIoRapidHash<T: BlockIo> {
+pub(crate) struct PageIoRapidHashV3<T: PageIo> {
     pub inner: T,
 }
 
-impl<T: BlockIo> BlockIoRapidHash<T> {
+impl<T: PageIo> PageIoRapidHashV3<T> {
     pub fn new(inner: T) -> Self {
         Self { inner }
     }
 }
 
-impl<T: Clone + BlockIo> Clone for BlockIoRapidHash<T> {
+impl<T: Clone + PageIo> Clone for PageIoRapidHashV3<T> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -183,7 +183,7 @@ impl<T: Clone + BlockIo> Clone for BlockIoRapidHash<T> {
     }
 }
 
-impl<B: BlockIo> BlockIo for BlockIoRapidHash<B> {
+impl<B: PageIo> PageIo for PageIoRapidHashV3<B> {
     type Buf = B::Buf;
 
     fn page_size(&self) -> InPgIdx {
@@ -197,7 +197,7 @@ impl<B: BlockIo> BlockIo for BlockIoRapidHash<B> {
     async fn read(&self, pg_idx: PgIdx) -> PageReadResult<Self::Buf> {
         let pg = self.inner.read(pg_idx).await?;
 
-        if !has_valid_checksum(pg.as_ref()) {
+        if !has_valid_checksum_rapidhash_v3(pg.as_ref()) {
             return Result::Err(PageReadError::Check(pg));
         }
 
@@ -211,7 +211,7 @@ impl<B: BlockIo> BlockIo for BlockIoRapidHash<B> {
         options: &WriteOptions,
     ) -> Result<()> {
         if options.update_checksum {
-            update_checksum(buf.as_mut());
+            update_checksum_rapidhash_v3(buf.as_mut());
         }
         self.inner.write(pg_idx, buf).await
     }

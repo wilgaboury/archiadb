@@ -77,11 +77,11 @@ While typical transactions can be either read or write, they are always strictly
 
 ## IO Layer
 
-ArchiaDB's transaction processing and persistent data structures are built atop a minimal IO layer API, referred to as BIO (for block input/output). The following is a simplified trait definition:
+ArchiaDB's transaction processing and persistent data structures are built atop a minimal IO layer API, referred to as PIO (for page input/output). The following is a simplified trait definition:
 
 
 ```rust
-trait BlockIo {
+trait PageIo {
     type Buf: AsMut<[u8]> + AsRef<[u8]>;
 
     fn page_size(&self) -> InPgIdx;
@@ -97,11 +97,11 @@ trait BlockIo {
 
 As may already be obvious, all IO is done via fixed-sized blocks which are referred to as pages. ArchiaDB attempts to choose a page size equal to the filesystem block size, but in some cases may choose a multiple of it; regardless, page size does not change for a database file after creation.
 
-The default implementation on Linux uses io_uring. In order to stay agnostic of async runtime, BIO runs its own background thread for request processing. Each BIO function creates a custom future object, then submits the future's waker and operation-specific data to an unbounded lock-free queue. The background thread polls this queue, automatically sleeping when there is no work to do, and translates each operation into io_uring requests that are batched, submitted, and reaped; finally, the waker is called to notify the async runtime when a given operation is finished.
+The default implementation on Linux uses io_uring. In order to stay agnostic of async runtime, PIO runs its own background thread for request processing. Each PIO function creates a custom future object, then submits the future's waker and operation-specific data to an unbounded lock-free queue. The background thread polls this queue, automatically sleeping when there is no work to do, and translates each operation into io_uring requests that are batched, submitted, and reaped; finally, the waker is called to notify the async runtime when a given operation is finished.
 
 One notable optimization is that sync function calls, which are translated to fsync requests, are temporally batched such that there is only ever one inflight fsync at any given time. This means that code throughout the database and across parallel task execution can liberally call sync without its latency ever being much higher than a standalone fsync call.
 
-Another optimization is the use of DMA and pools for zero-copy buffers. BIO registers a fixed number of DMA buffers with io_uring on initialization. A portion of these buffers, equal to the size of the completion queue, are reserved for heap buffer copying, and the rest are used as a zero-copy pool. Page buffers are needed whenever client code requests one for use in a write request or when the background thread needs one for returning read results. First, BIO attempts to hand out what is effectively a pointer to a buffer in the zero-copy pool. However, because client code can hold onto these buffers for indeterminate amounts of time, BIO will fall back to a regular heap-allocated buffer when none are available. These heap buffers then have their contents copied into/out of the reserved buffer range. This system ensures that the kernel is always operating on a fixed set of registered buffers, uses zero-copy when possible, and also never blocks CPU-bound work.
+Another optimization is the use of DMA and pools for zero-copy buffers. PIO registers a fixed number of DMA buffers with io_uring on initialization. A portion of these buffers, equal to the size of the completion queue, are reserved for heap buffer copying, and the rest are used as a zero-copy pool. Page buffers are needed whenever client code requests one for use in a write request or when the background thread needs one for returning read results. First, PIO attempts to hand out what is effectively a pointer to a buffer in the zero-copy pool. However, because client code can hold onto these buffers for indeterminate amounts of time, PIO will fall back to a regular heap-allocated buffer when none are available. These heap buffers then have their contents copied into/out of the reserved buffer range. This system ensures that the kernel is always operating on a fixed set of registered buffers, uses zero-copy when possible, and also never blocks CPU-bound work.
 
 
 ### Page Replication and Repair

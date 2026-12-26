@@ -15,7 +15,7 @@ use crate::{
     replicate::{Replicas, logical_to_physical_intern},
     uint::{InPgIdx, PgIdx},
     uring::{MAX_PAGE_SIZE, MIN_PAGE_SIZE},
-    util::{choose_page_size, from_bytes, from_bytes_mut, update_checksum},
+    util::{choose_page_size, from_bytes, from_bytes_mut, update_checksum_rapidhash_v3},
 };
 
 #[derive(Debug)]
@@ -120,7 +120,7 @@ impl DbFile {
                         create_options.replicas,
                         create_options.stripe,
                     );
-                    update_checksum(&mut buf);
+                    update_checksum_rapidhash_v3(&mut buf);
                     init_file.seek(SeekFrom::Start(idx * page_size))?;
                     init_file.write_all(&buf)?;
                 }
@@ -190,16 +190,6 @@ impl Drop for DbFile {
     fn drop(&mut self) {
         self.file.sync_all().expect("Failed to sync file on drop");
     }
-}
-
-fn init_path(path: &Path) -> Result<PathBuf> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow!("database path must point to file"))?;
-    let mut new_name = OsString::from(".");
-    new_name.push(name);
-    new_name.push(".init");
-    Ok(path.with_file_name(new_name))
 }
 
 pub(crate) fn sync_parent_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {

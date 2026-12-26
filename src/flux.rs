@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use anyhow::Result;
 
 use crate::{
-    bio::{BlockIo, PageReadError, PageReadResultExt},
     lalloc::LallocCtx,
+    pio::{PageIo, PageReadError, PageReadResultExt},
     uint::PgIdx,
 };
 
@@ -18,12 +18,12 @@ use crate::{
 /// a transaction, which may edit the same page multiple times.
 ///
 /// These allocations/pages are "in flux" because they are not yet persisted to disk.
-pub(crate) struct Flux<B: BlockIo> {
-    pub(crate) bio: B,
-    pub(crate) map: HashMap<PgIdx, *mut FluxMapValue<B>>,
+pub(crate) struct Flux<P: PageIo> {
+    pub(crate) pio: P,
+    pub(crate) map: HashMap<PgIdx, *mut FluxMapValue<P>>,
 }
 
-pub(crate) struct FluxMapValue<B: BlockIo> {
+pub(crate) struct FluxMapValue<B: PageIo> {
     pub(crate) state: FluxMapValueState,
     pub(crate) buf: B::Buf,
 }
@@ -34,17 +34,17 @@ pub(crate) enum FluxMapValueState {
     Owned,
 }
 
-pub(crate) enum FluxBuf<B: BlockIo> {
+pub(crate) enum FluxBuf<B: PageIo> {
     Disk(PgIdx, B::Buf),
     Alloc(FluxBufAlloc<B>),
 }
 
-pub(crate) struct FluxBufAlloc<B: BlockIo> {
+pub(crate) struct FluxBufAlloc<B: PageIo> {
     idx: u64,
     ptr: *mut FluxMapValue<B>,
 }
 
-impl<B: BlockIo> Drop for FluxBufAlloc<B> {
+impl<B: PageIo> Drop for FluxBufAlloc<B> {
     fn drop(&mut self) {
         let value = unsafe { &mut *self.ptr };
         match &mut value.state {
@@ -61,18 +61,18 @@ impl<B: BlockIo> Drop for FluxBufAlloc<B> {
     }
 }
 
-pub(crate) struct FluxBufMut<B: BlockIo> {
+pub(crate) struct FluxBufMut<B: PageIo> {
     idx: u64,
     ptr: *mut FluxMapValue<B>,
 }
 
-impl<B: BlockIo> FluxBufMut<B> {
+impl<B: PageIo> FluxBufMut<B> {
     pub(crate) fn idx(&self) -> PgIdx {
         self.idx
     }
 }
 
-impl<B: BlockIo> Drop for FluxBufMut<B> {
+impl<B: PageIo> Drop for FluxBufMut<B> {
     fn drop(&mut self) {
         let value = unsafe { &mut *self.ptr };
         match &mut value.state {
@@ -88,10 +88,10 @@ impl<B: BlockIo> Drop for FluxBufMut<B> {
     }
 }
 
-impl<B: BlockIo> Flux<B> {
-    pub(crate) fn new(bio: B) -> Self {
+impl<B: PageIo> Flux<B> {
+    pub(crate) fn new(pio: B) -> Self {
         Flux {
-            bio,
+            pio,
             map: HashMap::new(),
         }
     }
@@ -101,7 +101,7 @@ impl<B: BlockIo> Flux<B> {
     }
 
     pub(crate) fn buf_mut(&mut self, idx: PgIdx) -> FluxBufMut<B> {
-        let buf = self.bio.buf();
+        let buf = self.pio.buf();
         let ptr = Box::into_raw(Box::new(FluxMapValue {
             state: FluxMapValueState::Owned,
             buf,
@@ -112,7 +112,7 @@ impl<B: BlockIo> Flux<B> {
 
     pub(crate) async fn read(&self, idx: u64) -> Result<FluxBuf<B>> {
         match self.map.get(&idx) {
-            None => Ok(FluxBuf::Disk(idx, self.bio.read(idx).await.checked()?)),
+            None => Ok(FluxBuf::Disk(idx, self.pio.read(idx).await.checked()?)),
             Some(ptr) => {
                 let value = unsafe { &mut **ptr };
 
@@ -159,7 +159,7 @@ impl<B: BlockIo> Flux<B> {
         match self.map.get(&idx) {
             None => {
                 let buf = self
-                    .bio
+                    .pio
                     .read(idx)
                     .await
                     .map_err(PageReadError::into_anyhow)?;
@@ -231,7 +231,7 @@ impl<B: BlockIo> Flux<B> {
         let mut futs = Vec::with_capacity(self.map.len());
         for (k, v) in self.map.drain() {
             if let Some(buf) = Self::dealloc(v) {
-                futs.push(self.bio.write(k, buf));
+                futs.push(self.pio.write(k, buf));
             } else {
                 // NOTE: in future this could be replaced with buffer copy
                 panic!("could not take buffer for deallocation")
@@ -289,7 +289,7 @@ impl<B: BlockIo> Flux<B> {
     }
 }
 
-impl<B: BlockIo> Drop for Flux<B> {
+impl<B: PageIo> Drop for Flux<B> {
     fn drop(&mut self) {
         for (_k, ptr) in self.map.drain() {
             Self::dealloc(ptr);
@@ -297,7 +297,7 @@ impl<B: BlockIo> Drop for Flux<B> {
     }
 }
 
-impl<B: BlockIo> AsRef<[u8]> for FluxBuf<B> {
+impl<B: PageIo> AsRef<[u8]> for FluxBuf<B> {
     fn as_ref(&self) -> &[u8] {
         match self {
             FluxBuf::Disk(_pg_idx, buf) => buf.as_ref(),
@@ -309,14 +309,14 @@ impl<B: BlockIo> AsRef<[u8]> for FluxBuf<B> {
     }
 }
 
-impl<B: BlockIo> AsRef<[u8]> for FluxBufMut<B> {
+impl<B: PageIo> AsRef<[u8]> for FluxBufMut<B> {
     fn as_ref(&self) -> &[u8] {
         let value = unsafe { &mut *self.ptr };
         value.buf.as_mut()
     }
 }
 
-impl<B: BlockIo> AsMut<[u8]> for FluxBufMut<B> {
+impl<B: PageIo> AsMut<[u8]> for FluxBufMut<B> {
     fn as_mut(&mut self) -> &mut [u8] {
         let value = unsafe { &mut *self.ptr };
         value.buf.as_mut()
@@ -329,25 +329,25 @@ mod tests {
     use anyhow::Result;
 
     use crate::{
-        bio::{BlockIo, BlockIoMemory},
         flux::Flux,
+        pio::{PageIo, PageIoMemory},
         uring::MIN_PAGE_SIZE,
     };
 
     #[tokio::test]
     async fn verify_basic_workflow() -> Result<()> {
-        let bio = BlockIoMemory::new(MIN_PAGE_SIZE);
-        bio.alloc(2).await?;
+        let pio = PageIoMemory::new(MIN_PAGE_SIZE);
+        pio.alloc(2).await?;
 
-        let mut buf = bio.buf();
+        let mut buf = pio.buf();
         buf.fill(0x01);
-        bio.write(0, buf).await?;
+        pio.write(0, buf).await?;
 
-        let mut buf = bio.buf();
+        let mut buf = pio.buf();
         buf.fill(0x02);
-        bio.write(1, buf).await?;
+        pio.write(1, buf).await?;
 
-        let mut flux = Flux::new(bio.clone());
+        let mut flux = Flux::new(pio.clone());
 
         {
             let buf = flux.read(0).await?;
@@ -364,7 +364,7 @@ mod tests {
             buf.as_mut().fill(0x03);
         }
 
-        let buf = bio.read(0).await?;
+        let buf = pio.read(0).await?;
         assert!(buf.iter().all(|b| *b == 0x01));
 
         {
@@ -377,7 +377,7 @@ mod tests {
 
         flux.flush_and_clear().await?;
 
-        let buf = bio.read(0).await?;
+        let buf = pio.read(0).await?;
         assert!(buf.iter().all(|b| *b == 0x04));
 
         Ok(())

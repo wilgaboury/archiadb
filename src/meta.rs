@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
-    bio::{BlockIo, PageReadResultExt, WriteOptions},
     const_assert,
     file::DbFile,
+    pio::{PageIo, PageReadResultExt, WriteOptions},
     replicate::Replicas,
     uint::{InPgIdxDisk, PgIdx, PgIdxDisk, U16, U64, U128},
     uring::MIN_PAGE_SIZE,
@@ -131,15 +131,15 @@ impl MetaHandler {
         Self::from_bufs(buf1, buf2)
     }
 
-    pub(crate) async fn from_bio<B: BlockIo>(bio: &B) -> Result<Self> {
-        let buf1 = bio
+    pub(crate) async fn from_pio<B: PageIo>(pio: &B) -> Result<Self> {
+        let buf1 = pio
             .read(0)
             .await
             .unchecked()?
             .as_ref()
             .to_vec()
             .into_boxed_slice();
-        let buf2 = bio
+        let buf2 = pio
             .read(1)
             .await
             .unchecked()?
@@ -199,9 +199,9 @@ impl MetaHandler {
         self.len.load(Ordering::Acquire)
     }
 
-    pub(crate) async fn mutate_async<B: BlockIo>(
+    pub(crate) async fn mutate_async<B: PageIo>(
         &self,
-        bio: &B,
+        pio: &B,
         f: impl FnOnce(&mut Meta),
     ) -> Result<()> {
         let mut inner_guard = self.inner.lock().await;
@@ -216,11 +216,11 @@ impl MetaHandler {
 
             let pg_idx = if inner.is_first { 1 } else { 0 };
             {
-                let mut buf = bio.buf();
+                let mut buf = pio.buf();
                 buf.as_mut().copy_from_slice(&inner.back);
-                bio.write_with_options(pg_idx, buf, &WriteOptions::overwrite())
+                pio.write_with_options(pg_idx, buf, &WriteOptions::overwrite())
                     .await?;
-                bio.sync().await?;
+                pio.sync().await?;
             }
 
             std::mem::swap(&mut inner.front, &mut inner.back);
@@ -249,18 +249,18 @@ mod tests {
     use anyhow::Result;
     use function_name::named;
 
-    use crate::bio::BlockIo;
     use crate::meta::{CUR_FMT_VER, MAGIC, Meta};
+    use crate::pio::PageIo;
     use crate::replicate::Replicas;
     use crate::test::TmpDir;
-    use crate::util::{from_bytes, from_bytes_mut, update_checksum};
+    use crate::util::{from_bytes, from_bytes_mut, update_checksum_rapidhash_v3};
 
     #[named]
     #[test]
     fn test_mutate_async() -> Result<()> {
         let temp_dir = TmpDir::new(function_name!())?;
 
-        let (fio, meta_hand) = temp_dir.bio_and_meta_at("sync.db")?;
+        let (fio, meta_hand) = temp_dir.pio_and_meta_at("sync.db")?;
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -355,7 +355,7 @@ mod tests {
             meta.init(page_size, Replicas::ONE, 1);
             meta.version.set(meta.version.get() + 1);
         }
-        update_checksum(&mut buf);
+        update_checksum_rapidhash_v3(&mut buf);
 
         file.seek(SeekFrom::Start(page_size))?;
         file.write_all(&buf)?;

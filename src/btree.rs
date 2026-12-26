@@ -1,7 +1,6 @@
 use anyhow::{Ok, Result, bail};
 
 use crate::{
-    bio::{BlockIo, PageReadResultExt},
     bnode::{
         self, BNodeBuf, BNodeHeader, BNodeKind, BNodeRootHeader, LeafValue, LeafValueEncoded,
         LeafValueGetResult, SearchResult, SlotDisk, get_key_inner, get_key_leaf, get_page_ptr,
@@ -14,6 +13,7 @@ use crate::{
     flux::{Flux, FluxBuf, FluxBufMut},
     key::KeyBuf,
     lalloc::{LallocCtx, lalloc},
+    pio::{PageIo, PageReadResultExt},
     trie::KeyTrieNodeChildren,
     uint::{InPgIdx, PgIdx, PgIdxDisk},
     util::{ChecksumDisk, from_bytes, from_bytes_mut},
@@ -138,7 +138,7 @@ enum ScanState {
     End,
 }
 
-pub(crate) struct Scan<'a, 'b, B: BlockIo> {
+pub(crate) struct Scan<'a, 'b, B: PageIo> {
     direction: ScanDirection,
     range: ScanRange,
     root: &'a [u8],
@@ -148,7 +148,7 @@ pub(crate) struct Scan<'a, 'b, B: BlockIo> {
     state: ScanState,
 }
 
-impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
+impl<'a, 'b, B: PageIo> Scan<'a, 'b, B> {
     pub(crate) fn new(
         root: &'a [u8],
         range: ScanRange,
@@ -311,7 +311,7 @@ impl<'a, 'b, B: BlockIo> Scan<'a, 'b, B> {
     }
 }
 
-pub(crate) async fn get<B: BlockIo>(
+pub(crate) async fn get<B: PageIo>(
     key: &[u8],
     root: &[u8],
     flux: &Flux<B>,
@@ -355,7 +355,7 @@ pub(crate) async fn get<B: BlockIo>(
     }
 }
 
-async fn get_terminal_path<B: BlockIo>(
+async fn get_terminal_path<B: PageIo>(
     dir: ScanDirection,
     root: &[u8],
     flux: &Flux<B>,
@@ -430,7 +430,7 @@ pub(crate) enum UpsertValue<'a> {
 }
 
 impl<'a> UpsertValue<'a> {
-    pub(crate) async fn encode<'b, 'c, B: BlockIo>(
+    pub(crate) async fn encode<'b, 'c, B: PageIo>(
         self,
         ctx: &mut LallocCtx<'b, 'c, B>,
         flux: &mut Flux<B>,
@@ -445,7 +445,7 @@ impl<'a> UpsertValue<'a> {
     }
 }
 
-pub(crate) async fn upsert<'a, 'b, B: BlockIo>(
+pub(crate) async fn upsert<'a, 'b, B: PageIo>(
     key: &[u8],
     value: UpsertValue<'_>,
     root: &mut [u8],
@@ -505,7 +505,7 @@ pub(crate) async fn upsert<'a, 'b, B: BlockIo>(
     Ok(())
 }
 
-async fn upsert_leaf<'a, 'b, B: BlockIo>(
+async fn upsert_leaf<'a, 'b, B: PageIo>(
     search: SearchResult,
     mut fbuf: FluxBufMut<B>,
     key: &[u8],
@@ -567,7 +567,7 @@ async fn upsert_leaf<'a, 'b, B: BlockIo>(
     }
 }
 
-async fn upsert_inner<'a, 'b, B: BlockIo>(
+async fn upsert_inner<'a, 'b, B: PageIo>(
     split: PrevUpsertSplitResult,
     search: SearchResult,
     buf: &mut FluxBufMut<B>,
@@ -594,7 +594,7 @@ async fn upsert_inner<'a, 'b, B: BlockIo>(
     }
 }
 
-async fn upsert_root<'a, 'b, B: BlockIo>(
+async fn upsert_root<'a, 'b, B: PageIo>(
     split: PrevUpsertSplitResult,
     search: SearchResult,
     root: &mut [u8],
@@ -638,7 +638,7 @@ async fn upsert_root<'a, 'b, B: BlockIo>(
     Ok(())
 }
 
-async fn upsert_split_inner<'a, 'b, B: BlockIo>(
+async fn upsert_split_inner<'a, 'b, B: PageIo>(
     left: &mut FluxBufMut<B>,
     search_idx: InPgIdx,
     left_idx: u64,
@@ -688,7 +688,7 @@ async fn upsert_split_inner<'a, 'b, B: BlockIo>(
     Ok(PrevUpsertSplitResult::Split(left.idx(), key, right.idx()))
 }
 
-async fn free_at_leaf<'a, 'b, B: BlockIo>(
+async fn free_at_leaf<'a, 'b, B: PageIo>(
     leaf_buf: &mut [u8],
     idx: InPgIdx,
     txn_roots: &mut KeyTrieNodeChildren<TxnRoot<B>>,
@@ -704,7 +704,7 @@ async fn free_at_leaf<'a, 'b, B: BlockIo>(
                     pg_idx_1,
                     pg_idx_2,
                     &mut (),
-                    &mut async |idx, _| ctx.bio.read(idx).await.checked(),
+                    &mut async |idx, _| ctx.pio.read(idx).await.checked(),
                     &mut |data, _| {
                         flux.remove(data.idx());
 
@@ -759,7 +759,7 @@ async fn free_at_leaf<'a, 'b, B: BlockIo>(
     Ok(())
 }
 
-pub(crate) async fn delete<'a, 'b, B: BlockIo>(
+pub(crate) async fn delete<'a, 'b, B: PageIo>(
     key: &[u8],
     root: &mut [u8],
     txn_roots: &mut KeyTrieNodeChildren<TxnRoot<B>>,
@@ -825,7 +825,6 @@ mod tests {
     use rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
 
     use crate::{
-        bio::{BlockIo, BlockIoMemory, BlockIoRapidHash},
         bnode::{
             self, BNodeHeader,
             BNodeKind::{self},
@@ -838,73 +837,74 @@ mod tests {
         defer::Defer,
         flux::Flux,
         key::KeyBuf,
+        pio::{PageIo, PageIoMemory, PageIoRapidHashV3},
         test::{commit_btree_root_w_lalloc, init_basic_mem_db, shuffle, validate_reachability_db},
         trie::KeyTrieNodeChildren,
         uring::MIN_PAGE_SIZE,
         util::from_bytes_mut,
     };
 
-    async fn build_basic_three_level_tree() -> Result<BlockIoMemory> {
-        let bio = BlockIoMemory::new(MIN_PAGE_SIZE);
-        bio.alloc(8).await?;
+    async fn build_basic_three_level_tree() -> Result<PageIoMemory> {
+        let pio = PageIoMemory::new(MIN_PAGE_SIZE);
+        pio.alloc(8).await?;
 
-        let mut p0 = bio.buf();
+        let mut p0 = pio.buf();
 
         let h0 = from_bytes_mut::<BNodeRootHeader>(&mut p0);
         h0.init();
         bnode::insert_at_inner(&mut p0, 0, 2, b"g", 3);
         let p1 = p0.clone();
 
-        bio.write(0, p0).await?;
-        bio.write(1, p1).await?;
+        pio.write(0, p0).await?;
+        pio.write(1, p1).await?;
 
-        let mut p2 = bio.buf();
+        let mut p2 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p2).init(BNodeKind::Inner);
         bnode::insert_at_inner(&mut p2, 0, 4, b"d", 5);
         assert_eq!(from_bytes_mut::<BNodeHeader>(&mut p2).len(), 2);
-        bio.write(2, p2).await?;
+        pio.write(2, p2).await?;
 
-        let mut p3 = bio.buf();
+        let mut p3 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p3).init(BNodeKind::Inner);
         bnode::insert_at_inner(&mut p3, 0, 6, b"j", 7);
-        bio.write(3, p3).await?;
+        pio.write(3, p3).await?;
 
-        let mut p4 = bio.buf();
+        let mut p4 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p4).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p4, 0, b"a", &LeafValueEncoded::ValueEmbedded(b"00"));
         bnode::insert_at_leaf(&mut p4, 1, b"b", &LeafValueEncoded::ValueEmbedded(b"01"));
         bnode::insert_at_leaf(&mut p4, 2, b"c", &LeafValueEncoded::ValueEmbedded(b"02"));
-        bio.write(4, p4).await?;
+        pio.write(4, p4).await?;
 
-        let mut p5 = bio.buf();
+        let mut p5 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p5).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p5, 0, b"d", &LeafValueEncoded::ValueEmbedded(b"03"));
         bnode::insert_at_leaf(&mut p5, 1, b"e", &LeafValueEncoded::ValueEmbedded(b"04"));
         bnode::insert_at_leaf(&mut p5, 2, b"f", &LeafValueEncoded::ValueEmbedded(b"05"));
-        bio.write(5, p5).await?;
+        pio.write(5, p5).await?;
 
-        let mut p6 = bio.buf();
+        let mut p6 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p6).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p6, 0, b"g", &LeafValueEncoded::ValueEmbedded(b"06"));
         bnode::insert_at_leaf(&mut p6, 1, b"h", &LeafValueEncoded::ValueEmbedded(b"07"));
         bnode::insert_at_leaf(&mut p6, 2, b"i", &LeafValueEncoded::ValueEmbedded(b"08"));
-        bio.write(6, p6).await?;
+        pio.write(6, p6).await?;
 
-        let mut p7 = bio.buf();
+        let mut p7 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p7).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p7, 0, b"j", &LeafValueEncoded::ValueEmbedded(b"09"));
         bnode::insert_at_leaf(&mut p7, 1, b"k", &LeafValueEncoded::ValueEmbedded(b"10"));
         bnode::insert_at_leaf(&mut p7, 2, b"l", &LeafValueEncoded::ValueEmbedded(b"11"));
-        bio.write(7, p7).await?;
+        pio.write(7, p7).await?;
 
-        Ok(bio)
+        Ok(pio)
     }
 
-    async fn build_basic_flat() -> Result<BlockIoMemory> {
-        let bio = BlockIoMemory::new(MIN_PAGE_SIZE);
-        bio.alloc(6).await?;
+    async fn build_basic_flat() -> Result<PageIoMemory> {
+        let pio = PageIoMemory::new(MIN_PAGE_SIZE);
+        pio.alloc(6).await?;
 
-        let mut p0 = bio.buf();
+        let mut p0 = pio.buf();
 
         let h0 = from_bytes_mut::<BNodeRootHeader>(&mut p0);
         h0.init();
@@ -913,95 +913,95 @@ mod tests {
         bnode::insert_at_inner(&mut p0, 2, 4, b"j", 5);
         let p1 = p0.clone();
 
-        bio.write(0, p0).await?;
-        bio.write(1, p1).await?;
+        pio.write(0, p0).await?;
+        pio.write(1, p1).await?;
 
-        let mut p2 = bio.buf();
+        let mut p2 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p2).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p2, 0, b"a", &LeafValueEncoded::ValueEmbedded(b"00"));
         bnode::insert_at_leaf(&mut p2, 1, b"b", &LeafValueEncoded::ValueEmbedded(b"01"));
         bnode::insert_at_leaf(&mut p2, 2, b"c", &LeafValueEncoded::ValueEmbedded(b"02"));
-        bio.write(2, p2).await?;
+        pio.write(2, p2).await?;
 
-        let mut p3 = bio.buf();
+        let mut p3 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p3).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p3, 0, b"d", &LeafValueEncoded::ValueEmbedded(b"03"));
         bnode::insert_at_leaf(&mut p3, 1, b"e", &LeafValueEncoded::ValueEmbedded(b"04"));
         bnode::insert_at_leaf(&mut p3, 2, b"f", &LeafValueEncoded::ValueEmbedded(b"05"));
-        bio.write(3, p3).await?;
+        pio.write(3, p3).await?;
 
-        let mut p4: Vec<u8> = bio.buf();
+        let mut p4: Vec<u8> = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p4).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p4, 0, b"g", &LeafValueEncoded::ValueEmbedded(b"06"));
         bnode::insert_at_leaf(&mut p4, 1, b"h", &LeafValueEncoded::ValueEmbedded(b"07"));
         bnode::insert_at_leaf(&mut p4, 2, b"i", &LeafValueEncoded::ValueEmbedded(b"08"));
-        bio.write(4, p4).await?;
+        pio.write(4, p4).await?;
 
-        let mut p5 = bio.buf();
+        let mut p5 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p5).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p5, 0, b"j", &LeafValueEncoded::ValueEmbedded(b"09"));
         bnode::insert_at_leaf(&mut p5, 1, b"k", &LeafValueEncoded::ValueEmbedded(b"10"));
         bnode::insert_at_leaf(&mut p5, 2, b"l", &LeafValueEncoded::ValueEmbedded(b"11"));
-        bio.write(5, p5).await?;
+        pio.write(5, p5).await?;
 
-        Ok(bio)
+        Ok(pio)
     }
 
-    async fn build_basic_flat2() -> Result<BlockIoMemory> {
-        let bio = BlockIoMemory::new(MIN_PAGE_SIZE);
-        bio.alloc(7).await?;
+    async fn build_basic_flat2() -> Result<PageIoMemory> {
+        let pio = PageIoMemory::new(MIN_PAGE_SIZE);
+        pio.alloc(7).await?;
 
-        let mut p0 = bio.buf();
+        let mut p0 = pio.buf();
 
         let h0 = from_bytes_mut::<BNodeRootHeader>(&mut p0);
         h0.init();
         bnode::insert_init_at_inner(&mut p0, 2);
         let p1 = p0.clone();
 
-        bio.write(0, p0).await?;
-        bio.write(1, p1).await?;
+        pio.write(0, p0).await?;
+        pio.write(1, p1).await?;
 
-        let mut p2 = bio.buf();
+        let mut p2 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p2).init(BNodeKind::Inner);
         bnode::insert_at_inner(&mut p2, 0, 3, b"d", 4);
         bnode::insert_at_inner(&mut p2, 1, 4, b"g", 5);
         bnode::insert_at_inner(&mut p2, 2, 5, b"j", 6);
-        bio.write(2, p2).await?;
+        pio.write(2, p2).await?;
 
-        let mut p3 = bio.buf();
+        let mut p3 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p3).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p3, 0, b"a", &LeafValueEncoded::ValueEmbedded(b"00"));
         bnode::insert_at_leaf(&mut p3, 1, b"b", &LeafValueEncoded::ValueEmbedded(b"01"));
         bnode::insert_at_leaf(&mut p3, 2, b"c", &LeafValueEncoded::ValueEmbedded(b"02"));
-        bio.write(3, p3).await?;
+        pio.write(3, p3).await?;
 
-        let mut p4 = bio.buf();
+        let mut p4 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p4).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p4, 0, b"d", &LeafValueEncoded::ValueEmbedded(b"03"));
         bnode::insert_at_leaf(&mut p4, 1, b"e", &LeafValueEncoded::ValueEmbedded(b"04"));
         bnode::insert_at_leaf(&mut p4, 2, b"f", &LeafValueEncoded::ValueEmbedded(b"05"));
-        bio.write(4, p4).await?;
+        pio.write(4, p4).await?;
 
-        let mut p5: Vec<u8> = bio.buf();
+        let mut p5: Vec<u8> = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p5).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p5, 0, b"g", &LeafValueEncoded::ValueEmbedded(b"06"));
         bnode::insert_at_leaf(&mut p5, 1, b"h", &LeafValueEncoded::ValueEmbedded(b"07"));
         bnode::insert_at_leaf(&mut p5, 2, b"i", &LeafValueEncoded::ValueEmbedded(b"08"));
-        bio.write(5, p5).await?;
+        pio.write(5, p5).await?;
 
-        let mut p6 = bio.buf();
+        let mut p6 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p6).init(BNodeKind::Leaf);
         bnode::insert_at_leaf(&mut p6, 0, b"j", &LeafValueEncoded::ValueEmbedded(b"09"));
         bnode::insert_at_leaf(&mut p6, 1, b"k", &LeafValueEncoded::ValueEmbedded(b"10"));
         bnode::insert_at_leaf(&mut p6, 2, b"l", &LeafValueEncoded::ValueEmbedded(b"11"));
-        bio.write(6, p6).await?;
+        pio.write(6, p6).await?;
 
-        Ok(bio)
+        Ok(pio)
     }
 
     #[tokio::test]
     async fn get_test() -> Result<()> {
-        async fn assert_value<B: BlockIo>(key: &[u8], root: &[u8], flux: &Flux<B>, value: &[u8]) {
+        async fn assert_value<B: PageIo>(key: &[u8], root: &[u8], flux: &Flux<B>, value: &[u8]) {
             let mut ret = None;
 
             get(key, root, flux, &mut ret).await.unwrap();
@@ -1017,8 +1017,8 @@ mod tests {
             }
         }
 
-        async fn check_keys<B: BlockIo>(bio: B) -> Result<()> {
-            let mut flux = Flux::new(bio);
+        async fn check_keys<B: PageIo>(pio: B) -> Result<()> {
+            let mut flux = Flux::new(pio);
             let root_buf = flux.read(0).await?;
             let root = root_buf.as_ref();
 
@@ -1047,12 +1047,12 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_simple_fuzz() -> Result<()> {
-        let bio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
+        let pio = PageIoRapidHashV3::new(PageIoMemory::new(MIN_PAGE_SIZE));
         let defer = Defer::new();
-        let mut test_ctx = init_basic_mem_db(&bio, 0, &defer).await?;
+        let mut test_ctx = init_basic_mem_db(&pio, 0, &defer).await?;
         let mut root = test_ctx.root.buf.clone();
         let mut txn_roots = KeyTrieNodeChildren::new();
-        let mut flux = Flux::new(bio.clone());
+        let mut flux = Flux::new(pio.clone());
         let mut rng = StdRng::seed_from_u64(192347928);
         let mut map = HashMap::new();
 
@@ -1117,24 +1117,24 @@ mod tests {
             }
         }
 
-        validate_reachability_db(&bio).await?;
+        validate_reachability_db(&pio).await?;
         {
             let mut ctx = test_ctx.ctx();
             commit_btree_root_w_lalloc(&mut root, &mut ctx, &mut flux).await?;
         }
-        validate_reachability_db(&bio).await?;
+        validate_reachability_db(&pio).await?;
 
         Ok(())
     }
 
     #[tokio::test]
     async fn delete_simple_fuzz() -> Result<()> {
-        let bio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
+        let pio = PageIoRapidHashV3::new(PageIoMemory::new(MIN_PAGE_SIZE));
         let defer = Defer::new();
-        let mut test_ctx = init_basic_mem_db(&bio, 0, &defer).await?;
+        let mut test_ctx = init_basic_mem_db(&pio, 0, &defer).await?;
         let mut root = test_ctx.root.buf.clone();
         let mut txn_roots = KeyTrieNodeChildren::new();
-        let mut flux = Flux::new(bio.clone());
+        let mut flux = Flux::new(pio.clone());
         let mut rng = StdRng::seed_from_u64(9563820);
         let mut map = HashMap::new();
 
@@ -1194,12 +1194,12 @@ mod tests {
             }
         }
 
-        validate_reachability_db(&bio).await?;
+        validate_reachability_db(&pio).await?;
         {
             let mut ctx = test_ctx.ctx();
             commit_btree_root_w_lalloc(&mut root, &mut ctx, &mut flux).await?;
         }
-        validate_reachability_db(&bio).await?;
+        validate_reachability_db(&pio).await?;
 
         Ok(())
     }
@@ -1213,12 +1213,12 @@ mod tests {
 
     #[tokio::test]
     async fn scan_test() -> Result<()> {
-        let bio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
+        let pio = PageIoRapidHashV3::new(PageIoMemory::new(MIN_PAGE_SIZE));
         let defer = Defer::new();
-        let mut test_ctx = init_basic_mem_db(&bio, 0, &defer).await?;
+        let mut test_ctx = init_basic_mem_db(&pio, 0, &defer).await?;
         let mut root = test_ctx.root.buf.clone();
         let mut txn_roots = KeyTrieNodeChildren::new();
-        let mut flux = Flux::new(bio.clone());
+        let mut flux = Flux::new(pio.clone());
         let mut buf: [u8; size_of::<u64>()];
 
         fn int_to_key(i: u64) -> KeyBuf {
@@ -1238,7 +1238,7 @@ mod tests {
             }
         }
 
-        async fn scan_check<'a, 'b, B: BlockIo>(scan: &mut Scan<'a, 'b, B>, start: u64, end: u64) {
+        async fn scan_check<'a, 'b, B: PageIo>(scan: &mut Scan<'a, 'b, B>, start: u64, end: u64) {
             let mut i = start;
             while let Some((key, value)) = scan.next().await.unwrap() {
                 check_kv(i, &key, &value);

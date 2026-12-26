@@ -1,15 +1,15 @@
 use anyhow::Result;
 
 use crate::{
-    bio::BlockIo,
     bnode::in_pg_size_of,
     flux::Flux,
     lalloc::{LallocCtx, lalloc},
+    pio::PageIo,
     uint::{PgIdx, PgIdxDisk},
     util::{ChecksumDisk, from_bytes, from_bytes_mut},
 };
 
-pub(crate) async fn create<'a, 'b, B: BlockIo>(
+pub(crate) async fn create<'a, 'b, B: PageIo>(
     ctx: &mut LallocCtx<'a, 'b, B>,
     flux: &mut Flux<B>,
     value: &[u8],
@@ -29,12 +29,8 @@ pub(crate) async fn create<'a, 'b, B: BlockIo>(
     Ok(prev_pg_idx)
 }
 
-pub(crate) async fn read<B: BlockIo>(
-    flux: &Flux<B>,
-    mut pg_idx: u64,
-    buf: &mut [u8],
-) -> Result<()> {
-    let chunk_size = (flux.bio.page_size()
+pub(crate) async fn read<B: PageIo>(flux: &Flux<B>, mut pg_idx: u64, buf: &mut [u8]) -> Result<()> {
+    let chunk_size = (flux.pio.page_size()
         - in_pg_size_of::<PgIdxDisk>()
         - in_pg_size_of::<ChecksumDisk>()) as usize;
     let mut empty = buf.len();
@@ -58,10 +54,10 @@ mod tests {
     use rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
 
     use crate::{
-        bio::{BlockIoMemory, BlockIoRapidHash},
         bll,
         defer::Defer,
         flux::Flux,
+        pio::{PageIoMemory, PageIoRapidHashV3},
         test::init_basic_mem_db,
         uint::PgIdx,
         uring::MIN_PAGE_SIZE,
@@ -69,7 +65,7 @@ mod tests {
 
     #[tokio::test]
     async fn fuzz_block_linked_list() -> Result<()> {
-        const BIO_SIZE: PgIdx = 2000;
+        const PIO_SIZE: PgIdx = 2000;
         const ITERS: usize = 100;
         const MIN_VAL_SIZE: PgIdx = 2 * MIN_PAGE_SIZE;
         const MAX_VAL_SIZE: PgIdx = 8 * MIN_PAGE_SIZE;
@@ -77,10 +73,10 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(88369992);
 
         for _ in 0..ITERS {
-            let bio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
+            let pio = PageIoRapidHashV3::new(PageIoMemory::new(MIN_PAGE_SIZE));
             let defer = Defer::new();
-            let mut test_ctx = init_basic_mem_db(&bio, BIO_SIZE, &defer).await?;
-            let mut flux = Flux::new(bio.clone());
+            let mut test_ctx = init_basic_mem_db(&pio, PIO_SIZE, &defer).await?;
+            let mut flux = Flux::new(pio.clone());
 
             let size = rng.gen_range(MIN_VAL_SIZE..=MAX_VAL_SIZE);
             let mut buffer = vec![0u8; size as usize];

@@ -4,7 +4,6 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    bio::BlockIo,
     bnode::{
         self, BNodeKind, BNodeRootHeader, get_key_inner, get_key_leaf, get_page_ptr,
         get_value_leaf, in_pg_len, in_pg_size_of, read_slot, slots_len,
@@ -12,6 +11,7 @@ use crate::{
     flux::Flux,
     lalloc::Arena,
     meta::{FmtVer, MagicType},
+    pio::PageIo,
     uint::{InPgIdx, PgIdx, PgIdxDisk},
     util::from_bytes,
 };
@@ -245,7 +245,7 @@ struct BTreeResolved {
 }
 
 impl BTreeResolved {
-    pub(crate) async fn create<B: BlockIo>(root_buf: &[u8], flux: &mut Flux<B>) -> Result<Self> {
+    pub(crate) async fn create<B: PageIo>(root_buf: &[u8], flux: &mut Flux<B>) -> Result<Self> {
         let root = BNodeRoot::from(root_buf);
         let mut blocks = BTreeMap::new();
 
@@ -256,7 +256,7 @@ impl BTreeResolved {
         Ok(Self { root, blocks })
     }
 
-    pub(crate) async fn resolve_recurse<B: BlockIo>(
+    pub(crate) async fn resolve_recurse<B: PageIo>(
         idx: PgIdx,
         flux: &mut Flux<B>,
         blocks: &mut BTreeMap<PgIdx, BlockKind>,
@@ -286,7 +286,7 @@ pub(crate) fn dumb_log<P: AsRef<Path>>(path: P, str: &str) {
     }
 }
 
-pub(crate) async fn dumb_log_btree<P: AsRef<Path>, B: BlockIo>(
+pub(crate) async fn dumb_log_btree<P: AsRef<Path>, B: PageIo>(
     path: P,
     root: &[u8],
     flux: &mut Flux<B>,

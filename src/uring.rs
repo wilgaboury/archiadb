@@ -29,8 +29,8 @@ use parking_lot::Mutex;
 use thiserror::Error;
 
 use crate::{
-    bio::{BlockIo, PageReadError, PageReadResult, WriteOptions},
     file::DbFile,
+    pio::{PageIo, PageReadError, PageReadResult, WriteOptions},
     uint::{InPgIdx, PgIdx},
     util::{alloc_aligned_buffer, catch_unwind_anyhow, fs_block_size},
 };
@@ -131,7 +131,7 @@ pub struct IoLoopHandle {
 }
 
 #[derive(Clone, Debug)]
-pub struct BlockIoUring {
+pub struct PageIoUring {
     inner: Arc<Inner>,
     join: Arc<IoLoopHandle>,
 }
@@ -273,7 +273,7 @@ pub(crate) fn get_sys_mem_page_size() -> InPgIdx {
 }
 
 #[bon]
-impl BlockIoUring {
+impl PageIoUring {
     #[builder]
     pub(crate) fn builder(
         file: Arc<DbFile>,
@@ -386,7 +386,7 @@ impl BlockIoUring {
     }
 }
 
-impl BlockIo for BlockIoUring {
+impl PageIo for PageIoUring {
     type Buf = PageBuf;
 
     fn page_size(&self) -> InPgIdx {
@@ -408,7 +408,7 @@ impl BlockIo for BlockIoUring {
 
     async fn read(&self, pg_idx: u64) -> PageReadResult<PageBuf> {
         struct ReadFuture<'a> {
-            fio: &'a BlockIoUring,
+            fio: &'a PageIoUring,
             idx: u64,
             state: Arc<Mutex<ReadState>>,
         }
@@ -465,7 +465,7 @@ impl BlockIo for BlockIoUring {
         _options: &WriteOptions,
     ) -> impl Future<Output = Result<()>> {
         struct WriteFuture<'a> {
-            fio: &'a BlockIoUring,
+            fio: &'a PageIoUring,
             pg_idx: u64,
             state: Arc<Mutex<WriteState>>,
         }
@@ -519,7 +519,7 @@ impl BlockIo for BlockIoUring {
 
     async fn alloc(&self, len: PgIdx) -> Result<()> {
         pub struct AllocFuture<'a> {
-            fio: &'a BlockIoUring,
+            fio: &'a PageIoUring,
             len: u64,
             state: GenericOpStateRef,
         }
@@ -563,7 +563,7 @@ impl BlockIo for BlockIoUring {
 
     async fn sync(&self) -> Result<()> {
         struct SyncFuture<'a> {
-            fio: &'a BlockIoUring,
+            fio: &'a PageIoUring,
             state: GenericOpStateRef,
         }
 
@@ -1084,10 +1084,10 @@ mod tests {
     use tokio::{spawn, time::sleep};
 
     use crate::{
-        bio::PageReadResultExt,
         meta::NUM_HEADER_PAGES,
+        pio::PageReadResultExt,
         test::{TmpDir, retry_until_success_tokio},
-        util::update_checksum,
+        util::update_checksum_rapidhash_v3,
     };
 
     use super::*;
@@ -1098,7 +1098,7 @@ mod tests {
         let tmp = TmpDir::new(function_name!())?;
         let file = Arc::new(tmp.file()?);
         let page_size = file.probe_metadata()?.page_size;
-        let fio = BlockIoUring::builder()
+        let fio = PageIoUring::builder()
             .file(file)
             .page_size(page_size)
             .sq(2)
@@ -1125,7 +1125,7 @@ mod tests {
             .open(fio.inner.file().path())?;
 
         let mut test_buf = vec![1u8; fio.page_size() as usize];
-        update_checksum(&mut test_buf);
+        update_checksum_rapidhash_v3(&mut test_buf);
         file.write_all(&test_buf)?;
         file.flush()?;
         file.sync_all()?;
@@ -1151,7 +1151,7 @@ mod tests {
         let tmp = TmpDir::new(function_name!())?;
         let file = Arc::new(tmp.file()?);
         let page_size = file.probe_metadata()?.page_size;
-        let fio = BlockIoUring::builder()
+        let fio = PageIoUring::builder()
             .file(file.clone())
             .page_size(page_size)
             .sq(2)
@@ -1163,7 +1163,7 @@ mod tests {
             .append(true)
             .open(file.path())?;
         let mut test_buf = vec![1u8; fio.page_size() as usize];
-        update_checksum(&mut test_buf);
+        update_checksum_rapidhash_v3(&mut test_buf);
         file.write_all(&test_buf)?;
         file.flush()?;
         file.sync_all()?;
@@ -1194,7 +1194,7 @@ mod tests {
         file.read_exact(&mut buf)?;
 
         let mut res = vec![1u8; fio.page_size() as usize];
-        update_checksum(&mut res);
+        update_checksum_rapidhash_v3(&mut res);
         assert_eq!(res, buf);
 
         Ok(())
@@ -1208,7 +1208,7 @@ mod tests {
         let file = Arc::new(tmp.file()?);
         let meta = tmp.meta()?;
 
-        let fio = BlockIoUring::builder()
+        let fio = PageIoUring::builder()
             .file(file.clone())
             .page_size(meta.page_size())
             .sq(2)
@@ -1228,7 +1228,7 @@ mod tests {
         file.read_exact(&mut buf)?;
 
         let mut res = vec![1u8; fio.page_size() as usize];
-        update_checksum(&mut res);
+        update_checksum_rapidhash_v3(&mut res);
         assert_eq!(res, buf);
 
         Ok(())
@@ -1238,26 +1238,26 @@ mod tests {
     #[tokio::test]
     async fn test_simple_alloc() -> Result<()> {
         let temp_dir = TmpDir::new(function_name!())?;
-        let (bio, meta) = temp_dir.bio_and_meta_at("db")?;
+        let (pio, meta) = temp_dir.pio_and_meta_at("db")?;
         assert_eq!(NUM_HEADER_PAGES, meta.len());
 
-        bio.alloc(NUM_HEADER_PAGES + 1).await?;
-        assert!(NUM_HEADER_PAGES + 1 <= fs::metadata(bio.inner.file().path())?.len());
+        pio.alloc(NUM_HEADER_PAGES + 1).await?;
+        assert!(NUM_HEADER_PAGES + 1 <= fs::metadata(pio.inner.file().path())?.len());
         assert_eq!(
-            bio.page_size() * (NUM_HEADER_PAGES + 1),
-            fs::metadata(bio.inner.file().path())?.len()
+            pio.page_size() * (NUM_HEADER_PAGES + 1),
+            fs::metadata(pio.inner.file().path())?.len()
         );
 
-        let _read_test = bio.read(0).await.unchecked()?;
+        let _read_test = pio.read(0).await.unchecked()?;
 
-        bio.alloc(1000).await?;
-        assert!(1000 <= fs::metadata(bio.inner.file().path())?.len());
+        pio.alloc(1000).await?;
+        assert!(1000 <= fs::metadata(pio.inner.file().path())?.len());
         assert_eq!(
-            1000 * bio.page_size(),
-            fs::metadata(bio.inner.file().path())?.len()
+            1000 * pio.page_size(),
+            fs::metadata(pio.inner.file().path())?.len()
         );
 
-        let _read_test = bio.read(5).await.unchecked()?;
+        let _read_test = pio.read(5).await.unchecked()?;
 
         Ok(())
     }
@@ -1327,7 +1327,7 @@ mod tests {
         let tmp = TmpDir::new(function_name!())?;
         let file = Arc::new(tmp.file_at(LOC)?);
         let mut rng = StdRng::seed_from_u64(1293847982);
-        let fio = BlockIoUring::builder()
+        let fio = PageIoUring::builder()
             .file(file.clone())
             .page_size(fs_block_size(file.path())?)
             .build()?;

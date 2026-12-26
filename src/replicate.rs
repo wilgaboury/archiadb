@@ -5,9 +5,9 @@ use anyhow::{Result, bail};
 use arrayvec::ArrayVec;
 
 use crate::{
-    bio::{BlockIo, PageReadError, PageReadResult, PageReadResultExt, WriteOptions},
+    pio::{PageIo, PageReadError, PageReadResult, PageReadResultExt, WriteOptions},
     uint::{InPgIdx, PgIdx},
-    util::{ceil_div, corrupt_checksum, update_checksum},
+    util::{ceil_div, corrupt_checksum, update_checksum_rapidhash_v3},
 };
 
 #[cfg(test)]
@@ -40,13 +40,13 @@ impl TryFrom<u8> for Replicas {
 }
 
 #[derive(Clone)]
-pub(crate) struct BlockIoReplicateIntern<B: BlockIo> {
+pub(crate) struct PageIoReplicateIntern<B: PageIo> {
     replicas: Replicas,
     stripe: u64,
     inner: B,
 }
 
-impl<B: BlockIo> BlockIoReplicateIntern<B> {
+impl<B: PageIo> PageIoReplicateIntern<B> {
     pub(crate) fn new(replicas: Replicas, stripe: u64, inner: B) -> Self {
         assert!(stripe > 0);
         Self {
@@ -61,7 +61,7 @@ impl<B: BlockIo> BlockIoReplicateIntern<B> {
     }
 }
 
-impl<B: BlockIo> BlockIo for BlockIoReplicateIntern<B> {
+impl<B: PageIo> PageIo for PageIoReplicateIntern<B> {
     type Buf = B::Buf;
 
     fn page_size(&self) -> InPgIdx {
@@ -151,7 +151,7 @@ impl<B: BlockIo> BlockIo for BlockIoReplicateIntern<B> {
                     // read is important here because clearing the first meta buf could cause a file probe failure
                     // TODO: special read for index 0, otherwise clear
                     let mut buf = self.inner.read(idx).await.unchecked()?;
-                    update_checksum(buf.as_mut());
+                    update_checksum_rapidhash_v3(buf.as_mut());
                     corrupt_checksum(buf.as_mut());
 
                     futs.push(self.inner.write_with_options(idx, buf, &options));
@@ -206,19 +206,19 @@ impl<B: BlockIo> BlockIo for BlockIoReplicateIntern<B> {
 }
 
 #[derive(Clone)]
-pub(crate) struct BlockIoReplicateExtern<B: BlockIo> {
+pub(crate) struct PlockIoReplicateExtern<B: PageIo> {
     first: B,
     second: B,
 }
 
-impl<B: BlockIo> BlockIoReplicateExtern<B> {
+impl<B: PageIo> PlockIoReplicateExtern<B> {
     pub(crate) fn new(first: B, second: B) -> Self {
         assert!(first.page_size() == second.page_size());
         Self { first, second }
     }
 }
 
-impl<B: BlockIo> BlockIo for BlockIoReplicateExtern<B> {
+impl<B: PageIo> PageIo for PlockIoReplicateExtern<B> {
     type Buf = B::Buf;
 
     fn page_size(&self) -> InPgIdx {
@@ -258,9 +258,9 @@ impl<B: BlockIo> BlockIo for BlockIoReplicateExtern<B> {
         if options.overwrite {
             let mut b1 = self.first.read(pg_idx).await.unchecked()?;
             let mut b2 = self.second.read(pg_idx).await.unchecked()?;
-            update_checksum(b1.as_mut());
+            update_checksum_rapidhash_v3(b1.as_mut());
             corrupt_checksum(b1.as_mut());
-            update_checksum(b2.as_mut());
+            update_checksum_rapidhash_v3(b2.as_mut());
             corrupt_checksum(b2.as_mut());
 
             let mut options = options.clone();
@@ -306,12 +306,6 @@ impl<B: BlockIo> BlockIo for BlockIoReplicateExtern<B> {
     }
 }
 
-fn clear_corrupt_buf(buf: &mut [u8]) {
-    buf.fill(0);
-    update_checksum(buf);
-    corrupt_checksum(buf);
-}
-
 fn join_results<R, E>(tup: (Result<R, E>, Result<R, E>)) -> Result<R, E> {
     match tup {
         (Ok(r), Ok(_)) => Ok(r),
@@ -340,25 +334,25 @@ mod tests {
     use anyhow::Result;
 
     use crate::{
-        bio::{BlockIo, BlockIoMemory, BlockIoRapidHash, PageReadResultExt, WriteOptions},
-        replicate::{BlockIoReplicateExtern, BlockIoReplicateIntern, FAIL_AFTER_CLEAR, Replicas},
+        pio::{PageIo, PageIoMemory, PageIoRapidHashV3, PageReadResultExt, WriteOptions},
+        replicate::{FAIL_AFTER_CLEAR, PageIoReplicateIntern, PlockIoReplicateExtern, Replicas},
         uring::MIN_PAGE_SIZE,
-        util::{corrupt_checksum, update_checksum},
+        util::{corrupt_checksum, update_checksum_rapidhash_v3},
     };
 
     #[tokio::test]
     async fn check_single_basic() -> Result<()> {
         FAIL_AFTER_CLEAR.store(false, Ordering::Release);
 
-        let ubio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
-        ubio.alloc(4).await?;
-        let bio = BlockIoReplicateIntern::new(Replicas::FOUR, 1, ubio.clone());
+        let upio = PageIoRapidHashV3::new(PageIoMemory::new(MIN_PAGE_SIZE));
+        upio.alloc(4).await?;
+        let pio = PageIoReplicateIntern::new(Replicas::FOUR, 1, upio.clone());
 
         // clear
         for i in 0..4 {
-            let mut buf = ubio.buf();
+            let mut buf = upio.buf();
             buf.fill(0);
-            ubio.write_with_options(
+            upio.write_with_options(
                 i,
                 buf,
                 &WriteOptions::builder().update_checksum(false).build(),
@@ -366,23 +360,23 @@ mod tests {
             .await?;
         }
 
-        let mut buf = bio.buf();
+        let mut buf = pio.buf();
         buf.fill(1);
-        update_checksum(&mut buf);
+        update_checksum_rapidhash_v3(&mut buf);
 
         let truth = buf.clone();
 
-        bio.write(0, buf).await?;
+        pio.write(0, buf).await?;
         for i in 0..4 {
-            let buf = ubio.read(i).await.unchecked()?;
+            let buf = upio.read(i).await.unchecked()?;
             assert_eq!(truth, buf);
         }
-        assert_eq!(truth, bio.read(0).await.checked()?);
+        assert_eq!(truth, pio.read(0).await.checked()?);
 
         for i in 0..3 {
-            let mut buf = ubio.read(i).await?;
+            let mut buf = upio.read(i).await?;
             corrupt_checksum(&mut buf);
-            ubio.write_with_options(
+            upio.write_with_options(
                 i,
                 buf,
                 &WriteOptions::builder().update_checksum(false).build(),
@@ -390,40 +384,40 @@ mod tests {
             .await?;
         }
 
-        assert_eq!(truth, bio.read(0).await.checked()?);
+        assert_eq!(truth, pio.read(0).await.checked()?);
         for i in 0..4 {
-            let buf = ubio.read(i).await.unchecked()?;
+            let buf = upio.read(i).await.unchecked()?;
             assert_eq!(truth, buf);
         }
 
         FAIL_AFTER_CLEAR.store(true, Ordering::Release);
 
-        let mut buf = bio.buf();
+        let mut buf = pio.buf();
         buf.fill(2);
-        update_checksum(&mut buf);
+        update_checksum_rapidhash_v3(&mut buf);
 
         let truth = buf.clone();
 
-        let _ = bio
+        let _ = pio
             .write_with_options(0, buf, &WriteOptions::overwrite())
             .await;
 
         for i in 0..4 {
-            let buf = ubio.read(i).await.unchecked()?;
+            let buf = upio.read(i).await.unchecked()?;
             assert_ne!(truth, buf);
         }
 
         FAIL_AFTER_CLEAR.store(false, Ordering::Release);
 
-        let _ = bio
+        let _ = pio
             .write_with_options(0, truth.clone(), &WriteOptions::overwrite())
             .await;
 
         for i in 0..4 {
-            let buf = ubio.read(i).await.unchecked()?;
+            let buf = upio.read(i).await.unchecked()?;
             assert_eq!(truth, buf);
         }
-        assert_eq!(truth, bio.read(0).await.checked()?);
+        assert_eq!(truth, pio.read(0).await.checked()?);
 
         Ok(())
     }
@@ -432,33 +426,33 @@ mod tests {
     async fn check_single_striping() -> Result<()> {
         FAIL_AFTER_CLEAR.store(false, Ordering::Release);
 
-        let ubio = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
-        let bio = BlockIoReplicateIntern::new(Replicas::FOUR, 2, ubio.clone());
-        bio.alloc(4).await?; // 2 * ceil_div(4,2) * 4 = 16 physical pages
+        let upio = PageIoRapidHashV3::new(PageIoMemory::new(MIN_PAGE_SIZE));
+        let pio = PageIoReplicateIntern::new(Replicas::FOUR, 2, upio.clone());
+        pio.alloc(4).await?; // 2 * ceil_div(4,2) * 4 = 16 physical pages
 
-        let mut a = bio.buf();
+        let mut a = pio.buf();
         a.fill(0xAA);
-        update_checksum(&mut a);
-        let mut b = bio.buf();
+        update_checksum_rapidhash_v3(&mut a);
+        let mut b = pio.buf();
         b.fill(0xBB);
-        update_checksum(&mut b);
-        let mut c = bio.buf();
+        update_checksum_rapidhash_v3(&mut b);
+        let mut c = pio.buf();
         c.fill(0xCC);
-        update_checksum(&mut c);
-        let mut d = bio.buf();
+        update_checksum_rapidhash_v3(&mut c);
+        let mut d = pio.buf();
         d.fill(0xDD);
-        update_checksum(&mut d);
+        update_checksum_rapidhash_v3(&mut d);
 
-        bio.write(0, a.clone()).await?; // physical 0, 2, 4, 6
-        bio.write(1, b.clone()).await?; // physical 1, 3, 5, 7
-        bio.write(2, c.clone()).await?; // physical 8, 10, 12, 14
-        bio.write(3, d.clone()).await?; // physical 9, 11, 13, 15
+        pio.write(0, a.clone()).await?; // physical 0, 2, 4, 6
+        pio.write(1, b.clone()).await?; // physical 1, 3, 5, 7
+        pio.write(2, c.clone()).await?; // physical 8, 10, 12, 14
+        pio.write(3, d.clone()).await?; // physical 9, 11, 13, 15
 
         for i in 0..4u64 {
-            assert_eq!(ubio.read(2 * i).await.unchecked()?, a);
-            assert_eq!(ubio.read(2 * i + 1).await.unchecked()?, b);
-            assert_eq!(ubio.read(8 + 2 * i).await.unchecked()?, c);
-            assert_eq!(ubio.read(8 + 2 * i + 1).await.unchecked()?, d);
+            assert_eq!(upio.read(2 * i).await.unchecked()?, a);
+            assert_eq!(upio.read(2 * i + 1).await.unchecked()?, b);
+            assert_eq!(upio.read(8 + 2 * i).await.unchecked()?, c);
+            assert_eq!(upio.read(8 + 2 * i + 1).await.unchecked()?, d);
         }
         Ok(())
     }
@@ -467,35 +461,35 @@ mod tests {
     async fn check_multi() -> Result<()> {
         FAIL_AFTER_CLEAR.store(false, Ordering::Release);
 
-        let ubio1 = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
-        ubio1.alloc(1).await?;
-        let ubio2 = BlockIoRapidHash::new(BlockIoMemory::new(MIN_PAGE_SIZE));
-        ubio2.alloc(1).await?;
+        let upio1 = PageIoRapidHashV3::new(PageIoMemory::new(MIN_PAGE_SIZE));
+        upio1.alloc(1).await?;
+        let upio2 = PageIoRapidHashV3::new(PageIoMemory::new(MIN_PAGE_SIZE));
+        upio2.alloc(1).await?;
 
-        let bio = BlockIoReplicateExtern::new(ubio1.clone(), ubio2.clone());
+        let pio = PlockIoReplicateExtern::new(upio1.clone(), upio2.clone());
 
         {
-            let mut buf = bio.buf();
+            let mut buf = pio.buf();
             buf.fill(0);
-            bio.write(0, buf).await?;
+            pio.write(0, buf).await?;
 
-            let mut buf = bio.buf();
+            let mut buf = pio.buf();
             buf.fill(1);
-            bio.write(0, buf).await?;
+            pio.write(0, buf).await?;
         }
 
-        let mut truth = bio.buf();
+        let mut truth = pio.buf();
         truth.fill(1);
-        update_checksum(&mut truth);
+        update_checksum_rapidhash_v3(&mut truth);
 
-        assert_eq!(truth, ubio1.read(0).await.unchecked()?);
-        assert_eq!(truth, ubio2.read(0).await.unchecked()?);
-        assert_eq!(truth, bio.read(0).await.unchecked()?);
+        assert_eq!(truth, upio1.read(0).await.unchecked()?);
+        assert_eq!(truth, upio2.read(0).await.unchecked()?);
+        assert_eq!(truth, pio.read(0).await.unchecked()?);
 
         {
-            let mut buf = ubio1.read(0).await?;
+            let mut buf = upio1.read(0).await?;
             corrupt_checksum(&mut buf);
-            ubio1
+            upio1
                 .write_with_options(
                     0,
                     buf,
@@ -504,28 +498,28 @@ mod tests {
                 .await?;
         }
 
-        assert_eq!(truth, bio.read(0).await.unchecked()?);
-        assert_eq!(truth, ubio1.read(0).await.unchecked()?);
-        assert_eq!(truth, ubio2.read(0).await.unchecked()?);
+        assert_eq!(truth, pio.read(0).await.unchecked()?);
+        assert_eq!(truth, upio1.read(0).await.unchecked()?);
+        assert_eq!(truth, upio2.read(0).await.unchecked()?);
 
         FAIL_AFTER_CLEAR.store(true, Ordering::Release);
 
-        let mut not_true1 = bio.buf();
+        let mut not_true1 = pio.buf();
         not_true1.fill(2);
-        update_checksum(&mut not_true1);
+        update_checksum_rapidhash_v3(&mut not_true1);
 
         let not_true2 = truth;
 
-        let _ = bio
+        let _ = pio
             .write_with_options(0, not_true1.clone(), &WriteOptions::overwrite())
             .await;
 
-        assert_ne!(not_true1, ubio1.read(0).await.unchecked()?);
-        assert_ne!(not_true1, ubio2.read(0).await.unchecked()?);
-        assert_ne!(not_true2, ubio1.read(0).await.unchecked()?);
-        assert_ne!(not_true2, ubio2.read(0).await.unchecked()?);
+        assert_ne!(not_true1, upio1.read(0).await.unchecked()?);
+        assert_ne!(not_true1, upio2.read(0).await.unchecked()?);
+        assert_ne!(not_true2, upio1.read(0).await.unchecked()?);
+        assert_ne!(not_true2, upio2.read(0).await.unchecked()?);
 
-        assert!(matches!(bio.read(0).await.checked(), Err(_)));
+        assert!(matches!(pio.read(0).await.checked(), Err(_)));
 
         Ok(())
     }

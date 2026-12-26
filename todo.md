@@ -20,7 +20,3 @@
     - Posix (sychronous)
 - synchronous C API (pollster)
 - Bad block detection and reporting to replicas
-
-## Post-1.0
-
-- R-tree for spatial data
