@@ -569,7 +569,14 @@ impl<'a, B: PageIo> Txn<'a, B> {
                 wgaurds.0.push(wlock.lock().await);
             }
 
-            let lca = self.get_dirty_lca(dirty_lca_key.as_ref()).await?;
+            let dirty_sub = self
+                .roots
+                .remove(dirty_lca_key.as_ref(), &|_| false)
+                .unwrap();
+
+            let lca = self
+                .get_dirty_lca(dirty_lca_key.as_ref(), dirty_sub)
+                .await?;
 
             self.upsert_dirty_to_lca(&dirty_keys).await?;
 
@@ -614,7 +621,13 @@ impl<'a, B: PageIo> Txn<'a, B> {
         Ok(())
     }
 
-    async fn get_dirty_lca(&self, key_path: &KeyPath) -> Result<TxnMutRoot<B>> {
+    async fn get_dirty_lca(
+        &mut self,
+        key_path: &KeyPath,
+        _dirty_sub: KeyTrieNode<TxnRoot<B>>,
+    ) -> Result<TxnMutRoot<B>> {
+        // TODO: if lca is in write set can just return node, handle that case
+
         let (mut pg1, mut pg2) = (ROOT_PAGE_IDX_1, ROOT_PAGE_IDX_2);
 
         let mut key_buf = KeyPathBuf::new();
