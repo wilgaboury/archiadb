@@ -9,7 +9,7 @@
     1. Read the soft limit with getrlimit(RLIMIT_MEMLOCK, ...) or prlimit().
     2. Read your current locked amount from /proc/self/status, field VmLck.
     3. Subtract, ideally on page boundaries.
-- fuse filesystem using fuser
+- basic debug filesystem impl using fuser
 
 ## Pre-Beta
 
@@ -20,3 +20,6 @@
     - Posix (sychronous)
 - synchronous C API (pollster)
 - Bad block detection and reporting to replicas
+- fully featured fuse filesystem impl
+    - per process txn begin/commit
+    - file read/write abstraction (btree of index->block)

@@ -698,8 +698,12 @@ async fn free_at_leaf<'a, 'b, B: PageIo>(
     let value = get_value_leaf(leaf_buf, idx);
     match value {
         LeafValueGetResult::Btree { pg_idx_1, pg_idx_2 } => {
+            // TODO: need unified existing and new btree delete traversal, since new can be nested in old
+            // could drop the roots first to get rid of new mut root flux bufs
+
             if flux.is_allocated(pg_idx_1) && flux.is_allocated(pg_idx_2) {
                 // btree exists before txn
+                // NOTE: this doesn't work for existing btree with new children
                 visit_pages_btree_root(
                     pg_idx_1,
                     pg_idx_2,
@@ -718,17 +722,18 @@ async fn free_at_leaf<'a, 'b, B: PageIo>(
                 )
                 .await?;
             } else {
+                todo!()
                 // NOTE: if using cached roots when new, should add new visit function that takes root buf
-                visit_pages_btree_root(
-                    pg_idx_1,
-                    pg_idx_2,
-                    flux,
-                    &mut async |idx, flux| flux.read(idx).await,
-                    &mut |data, flux| {
-                        flux.free(data.idx(), ctx);
-                    },
-                )
-                .await?;
+                // visit_pages_btree_root(
+                //     pg_idx_1,
+                //     pg_idx_2,
+                //     flux,
+                //     &mut async |idx, flux| flux.read(idx).await,
+                //     &mut |data, flux| {
+                //         flux.free(data.idx(), ctx);
+                //     },
+                // )
+                // .await?;
             }
 
             let key = get_key_leaf(leaf_buf, idx);
