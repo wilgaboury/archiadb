@@ -18,7 +18,7 @@ use crate::{
     lock::{Lock, LockGuard, LockType},
     meta::MetaHandler,
     pio::{PageIo, PageReadResultExt, WriteOptions},
-    trie::{KeyTrie, KeyTrieNode},
+    trie::{KeyTrie, KeyTrieNode, KeyTrieNodeChildren},
     uint::PgIdx,
     util::{
         FrontBack, LockVec, ROOT_PAGE_IDX_1, ROOT_PAGE_IDX_2, btree_header_version,
@@ -237,11 +237,11 @@ pub enum Either<T1, T2> {
     That(T2),
 }
 
-impl<'a, B: PageIo> Txn<'a, B> {
+impl<'a, P: PageIo> Txn<'a, P> {
     pub(crate) fn to_lalloc_ctx<'b>(
         &'b mut self,
         root: &'b mut TxnMutRootLalloc,
-    ) -> LallocCtx<'b, 'a, B> {
+    ) -> LallocCtx<'b, 'a, P> {
         LallocCtx {
             galloc: &self.db.galloc,
             meta: &self.db.meta,
@@ -254,7 +254,7 @@ impl<'a, B: PageIo> Txn<'a, B> {
     pub(crate) fn to_lalloc_ctx_and_flux<'b>(
         &'b mut self,
         root: &'b mut TxnMutRootLalloc,
-    ) -> (LallocCtx<'b, 'a, B>, &'b mut Flux<B>) {
+    ) -> (LallocCtx<'b, 'a, P>, &'b mut Flux<P>) {
         (
             LallocCtx {
                 galloc: &self.db.galloc,
@@ -329,7 +329,7 @@ impl<'a, B: PageIo> Txn<'a, B> {
             }
         };
 
-        let mut root_buf: B::Buf;
+        let mut root_buf: P::Buf;
         let mut root = match &root_data {
             Either::This(mem_root) => mem_root.value.as_ref(),
             Either::That(buf) => buf.as_ref(),
@@ -574,11 +574,12 @@ impl<'a, B: PageIo> Txn<'a, B> {
                 .remove(dirty_lca_key.as_ref(), &|_| false)
                 .unwrap();
 
-            let lca = self
+            let (mut lca, mut children) = self
                 .get_dirty_lca(dirty_lca_key.as_ref(), dirty_sub)
                 .await?;
 
-            self.upsert_dirty_to_lca(&dirty_keys).await?;
+            Self::prune_dirty_sub(&mut children);
+            self.upsert_dirty_to_lca(&mut lca, children).await?;
 
             self.flux.flush_and_clear().await?;
             self.db.pio.sync().await?;
@@ -593,7 +594,7 @@ impl<'a, B: PageIo> Txn<'a, B> {
         Ok(())
     }
 
-    async fn write_root(&mut self, root: TxnMutRoot<B>) -> Result<()> {
+    async fn write_root(&mut self, root: TxnMutRoot<P>) -> Result<()> {
         let TxnMutRoot {
             mut buf,
             mut lalloc,
@@ -624,9 +625,12 @@ impl<'a, B: PageIo> Txn<'a, B> {
     async fn get_dirty_lca(
         &mut self,
         key_path: &KeyPath,
-        _dirty_sub: KeyTrieNode<TxnRoot<B>>,
-    ) -> Result<TxnMutRoot<B>> {
-        // TODO: if lca is in write set can just return node, handle that case
+        dirty_sub: KeyTrieNode<TxnRoot<P>>,
+    ) -> Result<(TxnMutRoot<P>, KeyTrieNodeChildren<TxnRoot<P>>)> {
+        let KeyTrieNode { value, children } = dirty_sub;
+        if let TxnRoot::Mut(root) = value {
+            return Ok((root, children));
+        }
 
         let (mut pg1, mut pg2) = (ROOT_PAGE_IDX_1, ROOT_PAGE_IDX_2);
 
@@ -662,18 +666,36 @@ impl<'a, B: PageIo> Txn<'a, B> {
         let mut lalloc_buf = buf.as_ref().to_vec().into_boxed_slice();
         lalloc_buf.copy_from_slice(buf.as_ref());
 
-        Ok(TxnMutRoot {
-            buf,
-            lalloc: TxnMutRootLalloc {
-                fb: FrontBack::new(front, back),
-                buf: lalloc_buf,
-                lalloc,
-                dirty: true,
+        Ok((
+            TxnMutRoot {
+                buf,
+                lalloc: TxnMutRootLalloc {
+                    fb: FrontBack::new(front, back),
+                    buf: lalloc_buf,
+                    lalloc,
+                    dirty: true,
+                },
             },
-        })
+            children,
+        ))
     }
 
-    async fn upsert_dirty_to_lca(&mut self, _dirty_keys: &BTreeSet<KeyPathBuf>) -> Result<()> {
+    fn prune_dirty_sub(children: &mut KeyTrieNodeChildren<TxnRoot<P>>) -> bool {
+        children.retain(|_key, value| match value.value {
+            TxnRoot::Cache(_) => Self::prune_dirty_sub(&mut value.children),
+            TxnRoot::Mut(ref mutable) => {
+                Self::prune_dirty_sub(&mut value.children) || mutable.lalloc.dirty
+            }
+            TxnRoot::New(_) => false,
+        });
+        children.is_empty()
+    }
+
+    async fn upsert_dirty_to_lca(
+        &mut self,
+        _txn_root: &mut TxnMutRoot<P>,
+        _children: KeyTrieNodeChildren<TxnRoot<P>>,
+    ) -> Result<()> {
         todo!()
     }
 }
