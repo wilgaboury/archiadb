@@ -500,9 +500,8 @@ impl<'a, P: PageIo> Txn<'a, P> {
         // TODO: need to handle btree insertion and whatnot
         btree::upsert(
             key,
-            UpsertValue::Value(value.to_leaf_val()),
+            UpsertValue::Value((value.to_leaf_val(), trie_children)),
             root_buf,
-            trie_children,
             &mut self.flux,
             &mut LallocCtx {
                 galloc: &self.db.galloc,
@@ -693,9 +692,26 @@ impl<'a, P: PageIo> Txn<'a, P> {
 
     async fn upsert_dirty_to_lca(
         &mut self,
-        _txn_root: &mut TxnMutRoot<P>,
-        _children: KeyTrieNodeChildren<TxnRoot<P>>,
+        txn_root: &mut TxnMutRoot<P>,
+        children: KeyTrieNodeChildren<TxnRoot<P>>,
     ) -> Result<()> {
+        for (key, _value) in children {
+            // TODO: if value is cache, read and init TxnMutRoot
+            let root = todo!();
+
+            let (mut ctx, flux) = self.to_lalloc_ctx_and_flux(&mut txn_root.lalloc);
+            btree::upsert(
+                &key,
+                UpsertValue::BTreeReplace((0, 0)), // TODO: replace
+                txn_root.buf.as_mut(),
+                flux,
+                &mut ctx,
+            )
+            .await?;
+
+            self.write_root(root).await?;
+        }
+
         todo!()
     }
 }
