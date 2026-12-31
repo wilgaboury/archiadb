@@ -197,6 +197,10 @@ impl FrontBack {
         self.back
     }
 
+    pub(crate) fn tuple(&self) -> (PgIdx, PgIdx) {
+        (self.front, self.back)
+    }
+
     pub(crate) fn flip(&mut self) {
         std::mem::swap(&mut self.front, &mut self.back);
     }

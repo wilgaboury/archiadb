@@ -101,13 +101,24 @@ impl<B: PageIo> Flux<B> {
     }
 
     pub(crate) fn buf_mut(&mut self, idx: PgIdx) -> FluxBufMut<B> {
-        let buf = self.pio.buf();
+        self.buf_mut_with(self.pio.buf(), idx)
+    }
+
+    pub(crate) fn buf_mut_with(&mut self, buf: B::Buf, idx: PgIdx) -> FluxBufMut<B> {
         let ptr = Box::into_raw(Box::new(FluxMapValue {
             state: FluxMapValueState::Owned,
             buf,
         }));
         self.map.insert(idx, ptr);
         FluxBufMut { idx, ptr }
+    }
+
+    pub(crate) fn register(&mut self, buf: B::Buf, idx: PgIdx) {
+        let ptr = Box::into_raw(Box::new(FluxMapValue {
+            state: FluxMapValueState::None,
+            buf,
+        }));
+        self.map.insert(idx, ptr);
     }
 
     pub(crate) async fn read(&self, idx: u64) -> Result<FluxBuf<B>> {

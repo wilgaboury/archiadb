@@ -695,24 +695,66 @@ impl<'a, P: PageIo> Txn<'a, P> {
         txn_root: &mut TxnMutRoot<P>,
         children: KeyTrieNodeChildren<TxnRoot<P>>,
     ) -> Result<()> {
-        for (key, _value) in children {
-            // TODO: if value is cache, read and init TxnMutRoot
-            let root = todo!();
+        for (key, value) in children {
+            let child = match value.value {
+                TxnRoot::Cache(_) => {
+                    let mut ret: Option<BTreeGetResult> = None;
+                    btree::get(&key, txn_root.buf.as_ref(), &mut self.flux, &mut ret).await?;
+                    match ret {
+                        Some(BTreeGetResult::BTree { pg_idx_1, pg_idx_2 }) => {
+                            let b1 = self.db.pio.read(pg_idx_1).await.unchecked()?;
+                            let b2 = self.db.pio.read(pg_idx_2).await.unchecked()?;
+                            let (front, buf, back, _) =
+                                order_front_back(pg_idx_1, b1, pg_idx_2, b2, btree_header_version)?;
+                            let lalloc =
+                                TxnMutRootLalloc::new(FrontBack::new(front, back), buf.as_ref());
+                            TxnMutRoot { buf, lalloc }
+                        }
+                        _ => bail!("there must be a btree here"),
+                    }
+                }
+                TxnRoot::Mut(txn_mut_root) => txn_mut_root,
+                TxnRoot::New(_) => continue,
+            };
 
-            let (mut ctx, flux) = self.to_lalloc_ctx_and_flux(&mut txn_root.lalloc);
-            btree::upsert(
-                &key,
-                UpsertValue::BTreeReplace((0, 0)), // TODO: replace
-                txn_root.buf.as_mut(),
-                flux,
-                &mut ctx,
-            )
-            .await?;
+            let pgs = {
+                let TxnMutRoot {
+                    mut buf,
+                    lalloc: mut txn_lalloc,
+                } = child;
 
-            self.write_root(root).await?;
+                // update version
+                {
+                    let new_root_header = from_bytes_mut::<BNodeRootHeader>(buf.as_mut());
+                    let cur_root_header = from_bytes::<BNodeRootHeader>(&txn_lalloc.buf);
+                    new_root_header
+                        .version
+                        .set(cur_root_header.version.get() + 1);
+                }
+
+                let (mut ctx, flux) = self.to_lalloc_ctx_and_flux(&mut txn_lalloc);
+                write_fl_and_reset(buf.as_mut(), &mut ctx, flux).await?;
+                let pg_idx = crate::lalloc::lalloc(&mut ctx).await?;
+
+                flux.register(buf, pg_idx);
+
+                (pg_idx, txn_lalloc.fb.front())
+            };
+
+            {
+                let (mut ctx, flux) = self.to_lalloc_ctx_and_flux(&mut txn_root.lalloc);
+                btree::upsert(
+                    &key,
+                    UpsertValue::BTreeReplace(pgs),
+                    txn_root.buf.as_mut(),
+                    flux,
+                    &mut ctx,
+                )
+                .await?;
+            }
         }
 
-        todo!()
+        Ok(())
     }
 }
 
