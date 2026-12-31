@@ -1,5 +1,6 @@
 ## Pre-Alpha
 
+- need to give serious thought to what happens when a page is allocated, then written to flux, then an error occurs and is caught in the txn procedure, meaning a pointer to it is not commited all the way to a btree root, which would result in the page being effectively leaked upon commit. One option would be if a non-validation related error occurs, we need to just poisin the transaction and fail all future operations.
 - unify first byte page type
 - btree len field to the btree root for constant time len operations
 - snapshot utility function, takes a txn, key_path and new db

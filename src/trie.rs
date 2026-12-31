@@ -174,7 +174,11 @@ impl KeyTrie<LockType> {
             None => bail!("Cannot read node outside transaction bounds"),
         };
 
-        for key in key_path.into_iter() {
+        if key_path.len() == 0 {
+            bail!("Cannot read from empty key path");
+        }
+
+        for key in key_path.into_iter().take(key_path.len() - 1) {
             if node.value == LockType::ReadRecursive || node.value == LockType::Write {
                 return Ok(());
             } else if let Some(next_node) = node.children.get(key) {
@@ -600,10 +604,10 @@ mod tests {
                 .is_ok()
         );
 
-        assert!(trie.validate_read(&key_path![]).is_ok());
+        assert!(trie.validate_read(&key_path![]).is_err());
         assert!(trie.validate_write(&key_path![]).is_err());
 
-        assert!(trie.validate_read(&key_path![b"rand"]).is_err());
+        assert!(trie.validate_read(&key_path![b"rand"]).is_ok());
         assert!(trie.validate_write(&key_path![b"rand"]).is_err());
     }
 

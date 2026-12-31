@@ -215,11 +215,38 @@ pub enum WriteValue<'a> {
 }
 
 impl<'a> WriteValue<'a> {
-    pub(crate) fn to_leaf_val(self) -> LeafValue<'a> {
-        match self {
-            WriteValue::BTree => todo!(),
+    pub(crate) async fn to_leaf_val<P: PageIo>(
+        self,
+        key: &[u8],
+        ctx: &mut LallocCtx<'_, '_, P>,
+        flux: &mut Flux<P>,
+        children: &mut KeyTrieNodeChildren<TxnRoot<P>>,
+    ) -> Result<LeafValue<'a>> {
+        Ok(match self {
+            WriteValue::BTree => {
+                let mut b1 = flux.buf_mut(crate::lalloc::lalloc(ctx).await?);
+                let mut b2 = flux.buf_mut(crate::lalloc::lalloc(ctx).await?);
+
+                from_bytes_mut::<BNodeRootHeader>(b1.as_mut()).init();
+                from_bytes_mut::<BNodeRootHeader>(b2.as_mut()).init();
+
+                let ret = LeafValue::Btree {
+                    pg_idx_1: b1.idx(),
+                    pg_idx_2: b2.idx(),
+                };
+
+                children.insert(
+                    key.to_vec().into_boxed_slice(),
+                    KeyTrieNode::new(TxnRoot::New(TxnNewRoot {
+                        idxs: (b1.idx(), b2.idx()),
+                        buf: b1,
+                    })),
+                );
+
+                ret
+            }
             WriteValue::Data(data) => LeafValue::Value(data),
-        }
+        })
     }
 }
 
@@ -498,18 +525,24 @@ impl<'a, P: PageIo> Txn<'a, P> {
         lalloc.dirty = true;
 
         // TODO: need to handle btree insertion and whatnot
+
+        let mut ctx = LallocCtx {
+            galloc: &self.db.galloc,
+            meta: &self.db.meta,
+            pio: &self.db.pio,
+            defer_guard: &mut self.defer_guard,
+            root: lalloc,
+        };
+        let upsert_value = value
+            .to_leaf_val(key, &mut ctx, &mut self.flux, &mut trie_children)
+            .await?;
+
         btree::upsert(
             key,
-            UpsertValue::Value((value.to_leaf_val(), trie_children)),
+            UpsertValue::Value((upsert_value, trie_children)),
             root_buf,
             &mut self.flux,
-            &mut LallocCtx {
-                galloc: &self.db.galloc,
-                meta: &self.db.meta,
-                pio: &self.db.pio,
-                defer_guard: &mut self.defer_guard,
-                root: lalloc,
-            },
+            &mut ctx,
         )
         .await?;
 
@@ -810,6 +843,29 @@ mod tests {
             err.to_string()
                 .contains("file is not an archia db file or magic number is corrupted")
         );
+
+        Ok(())
+    }
+
+    #[named]
+    #[tokio::test]
+    async fn test_simple_get_set() -> Result<()> {
+        let tmp = TmpDir::new(function_name!())?;
+        let db = tmp.db().await?;
+
+        {
+            let mut txn = db.txn().write(key_path![])?.begin().await;
+            txn.upsert(key_path![b"a"], WriteValue::BTree).await?;
+            txn.upsert(key_path![b"a", b"b"], WriteValue::Data(b"1"))
+                .await?;
+            txn.commit().await?;
+        }
+
+        {
+            let txn = db.txn().read(key_path![b"a"])?.begin().await;
+            let ret = txn.read(key_path![b"a", b"b"]).await?;
+            assert_eq!(ret.unwrap().as_ref(), b"1");
+        }
 
         Ok(())
     }
