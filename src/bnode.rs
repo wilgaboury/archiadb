@@ -1,16 +1,16 @@
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 
 use crate::{
-    bll,
     btree::BTreeGetResult,
     const_assert,
     flux::Flux,
     lalloc::{Arena, LallocCtx},
+    page::BNodeKind,
     pio::PageIo,
     uint::{InPgIdx, InPgIdxDisk, PgIdx, PgIdxDisk, U24, U64},
     uring::MIN_PAGE_SIZE,
     util::{ChecksumDisk, from_bytes, from_bytes_mut},
+    vll,
 };
 
 type Slot = InPgIdx;
@@ -34,34 +34,6 @@ const MAX_KEY_SIZE: usize = 256;
 /// - checksum: u64
 
 #[repr(u8)]
-#[derive(PartialEq, Eq, Debug, Clone, Copy, Serialize, Deserialize)]
-pub(crate) enum BNodeKind {
-    Root = 0,
-    Inner,
-    Leaf,
-}
-
-impl From<u8> for BNodeKind {
-    fn from(value: u8) -> Self {
-        match value {
-            0 => BNodeKind::Root,
-            1 => BNodeKind::Inner,
-            2 => BNodeKind::Leaf,
-            _ => panic!("invalid discriminant"),
-        }
-    }
-}
-
-impl BNodeKind {
-    pub fn header_size(&self) -> InPgIdx {
-        match self {
-            BNodeKind::Root => size_of::<BNodeRootHeader>() as InPgIdx,
-            BNodeKind::Inner | BNodeKind::Leaf => size_of::<BNodeHeader>() as InPgIdx,
-        }
-    }
-}
-
-#[repr(u8)]
 #[derive(PartialEq, Eq, Debug, Clone)]
 pub(crate) enum LeafValueKind {
     Btree = 0,
@@ -78,24 +50,8 @@ pub(crate) struct BNodeHeader {
 
 impl BNodeHeader {
     pub(crate) fn init(&mut self, kind: BNodeKind) {
-        self.set_kind(kind);
-        self.set_len(0);
-    }
-
-    pub(crate) fn kind(&self) -> BNodeKind {
-        self.kind
-    }
-
-    pub(crate) fn set_kind(&mut self, kind: BNodeKind) {
         self.kind = kind;
-    }
-
-    pub(crate) fn len(&self) -> u64 {
-        self.len.get()
-    }
-
-    pub(crate) fn set_len(&mut self, len: u64) {
-        self.len.set(len);
+        self.len.set(0);
     }
 }
 
@@ -182,13 +138,13 @@ pub(crate) fn slots_len(buf: &[u8]) -> InPgIdx {
     let header = from_bytes::<BNodeHeader>(buf);
     match header.kind {
         BNodeKind::Root | BNodeKind::Inner => {
-            if header.len() > 0 {
-                header.len() - 1
+            if header.len.get() > 0 {
+                header.len.get() - 1
             } else {
                 0
             }
         }
-        BNodeKind::Leaf => header.len(),
+        BNodeKind::Leaf => header.len.get(),
     }
 }
 
@@ -223,12 +179,12 @@ pub(crate) fn root_to_inner(buf: &mut [u8]) {
     let slots_end = slots_start + slots_len(buf) * in_pg_size_of::<SlotDisk>();
     let dest = in_pg_size_of::<BNodeHeader>();
     buf.copy_within(slots_start as usize..slots_end as usize, dest as usize);
-    buf.header_mut().set_kind(BNodeKind::Inner);
+    buf.header_mut().kind = BNodeKind::Inner;
 }
 
 pub(crate) fn insert_init_inner(buf: &mut [u8], ptr: u64) {
     let header = buf.header_mut();
-    header.set_len(header.len() + 1);
+    header.len.set(header.len.get() + 1);
     let end = in_pg_len(buf) - in_pg_size_of::<ChecksumDisk>();
     let start = end - in_pg_size_of::<PgIdxDisk>();
     from_bytes_mut::<PgIdxDisk>(&mut buf[start as usize..end as usize]).set(ptr);
@@ -236,7 +192,7 @@ pub(crate) fn insert_init_inner(buf: &mut [u8], ptr: u64) {
 
 pub(crate) fn insert_init_at_inner(buf: &mut [u8], child: PgIdx) {
     let header = from_bytes_mut::<BNodeHeader>(buf);
-    header.set_len(1);
+    header.len.set(1);
 
     let start = in_pg_len(buf) - in_pg_size_of::<ChecksumDisk>() - in_pg_size_of::<PgIdxDisk>();
     let end = start + in_pg_size_of::<PgIdxDisk>();
@@ -295,10 +251,10 @@ pub(crate) fn insert_at_inner(buf: &mut [u8], idx: InPgIdx, left: PgIdx, key: &[
 
     {
         let header = buf.header_mut();
-        if header.len() == 0 {
-            header.set_len(2);
+        if header.len.get() == 0 {
+            header.len.set(2);
         } else {
-            header.set_len(header.len() + 1);
+            header.len.set(header.len.get() + 1);
         }
     }
 }
@@ -348,7 +304,7 @@ pub(crate) fn remove_at_inner(buf: &mut [u8], idx: InPgIdx) {
 
     {
         let header = buf.header_mut();
-        header.set_len(header.len() - 1);
+        header.len.set(header.len.get() - 1);
     }
 }
 
@@ -398,7 +354,7 @@ pub(crate) fn insert_at_leaf(buf: &mut [u8], idx: InPgIdx, key: &[u8], value: &L
 
     {
         let header = buf.header_mut();
-        header.set_len(header.len() + 1);
+        header.len.set(header.len.get() + 1);
     }
 }
 
@@ -444,7 +400,7 @@ pub(crate) fn remove_at_leaf(buf: &mut [u8], idx: InPgIdx) {
 
     {
         let header = buf.header_mut();
-        header.set_len(header.len() - 1);
+        header.len.set(header.len.get() - 1);
     }
 }
 
@@ -556,7 +512,7 @@ pub(crate) async fn encode_value<'v, 'a, 'b, B: PageIo>(
             if buf.len() < 256 {
                 LeafValueEncoded::ValueEmbedded(buf)
             } else {
-                let pg_idx = bll::create(ctx, flux, buf).await?;
+                let pg_idx = vll::create(ctx, flux, buf).await?;
                 LeafValueEncoded::ValueLinkedList {
                     pg_idx,
                     len: buf.len() as u64,
@@ -714,7 +670,7 @@ impl SearchResult {
 pub(crate) fn search_inner(buf: &[u8], target: &[u8]) -> SearchResult {
     let header = from_bytes::<BNodeHeader>(buf);
 
-    if header.len() <= 1 {
+    if header.len.get() <= 1 {
         return SearchResult::Insert(0);
     }
 
@@ -775,7 +731,7 @@ mod tests {
         let header = from_bytes::<BNodeRootHeader>(slice);
         assert_eq!({ header.node.kind.clone() }, BNodeKind::Root);
         assert_eq!(header.version.get(), 0);
-        assert_eq!(header.node.len(), 0);
+        assert_eq!(header.node.len.get(), 0);
     }
 
     #[test]
@@ -891,17 +847,17 @@ mod tests {
         {
             page.header_mut().init(BNodeKind::Inner);
         }
-        assert_eq!(0, page.header().len());
+        assert_eq!(0, page.header().len.get());
 
         insert_init_inner(&mut page, 1);
         assert_eq!(1, get_page_ptr(&page, 0));
-        assert_eq!(1, page.header().len());
+        assert_eq!(1, page.header().len.get());
 
         insert_at_inner(&mut page, 0, 2, b"AAA", 3);
         assert_eq!(2, get_page_ptr(&page, 0));
         assert_eq!(b"AAA", get_key_inner(&page, 0));
         assert_eq!(3, get_page_ptr(&page, 1));
-        assert_eq!(2, page.header().len());
+        assert_eq!(2, page.header().len.get());
 
         insert_at_inner(&mut page, 1, 3, b"BBB", 4);
         assert_eq!(2, get_page_ptr(&page, 0));
@@ -909,7 +865,7 @@ mod tests {
         assert_eq!(3, get_page_ptr(&page, 1));
         assert_eq!(b"BBB", get_key_inner(&page, 1));
         assert_eq!(4, get_page_ptr(&page, 2));
-        assert_eq!(3, page.header().len());
+        assert_eq!(3, page.header().len.get());
 
         insert_at_inner(&mut page, 0, 1, b"CCC", 2);
         assert_eq!(1, get_page_ptr(&page, 0));
@@ -919,7 +875,7 @@ mod tests {
         assert_eq!(3, get_page_ptr(&page, 2));
         assert_eq!(b"BBB", get_key_inner(&page, 2));
         assert_eq!(4, get_page_ptr(&page, 3));
-        assert_eq!(4, page.header().len());
+        assert_eq!(4, page.header().len.get());
 
         insert_at_inner(&mut page, 2, 5, b"DDD", 6);
         assert_eq!(1, get_page_ptr(&page, 0));
@@ -931,7 +887,7 @@ mod tests {
         assert_eq!(6, get_page_ptr(&page, 3));
         assert_eq!(b"BBB", get_key_inner(&page, 3));
         assert_eq!(4, get_page_ptr(&page, 4));
-        assert_eq!(5, page.header().len());
+        assert_eq!(5, page.header().len.get());
 
         Ok(())
     }
@@ -944,7 +900,7 @@ mod tests {
             page.header_mut().init(BNodeKind::Leaf);
         }
 
-        assert_eq!(0, page.header().len());
+        assert_eq!(0, page.header().len.get());
 
         insert_at_leaf(
             &mut page,
@@ -960,7 +916,7 @@ mod tests {
                 _ => panic!("expected embedded value"),
             }
         );
-        assert_eq!(1, page.header().len());
+        assert_eq!(1, page.header().len.get());
 
         insert_at_leaf(
             &mut page,
@@ -984,7 +940,7 @@ mod tests {
                 _ => panic!("expected embedded value"),
             }
         );
-        assert_eq!(2, page.header().len());
+        assert_eq!(2, page.header().len.get());
 
         insert_at_leaf(
             &mut page,
@@ -1019,7 +975,7 @@ mod tests {
                 _ => panic!("expected embedded value"),
             }
         );
-        assert_eq!(3, page.header().len());
+        assert_eq!(3, page.header().len.get());
 
         insert_at_leaf(
             &mut page,
@@ -1063,7 +1019,7 @@ mod tests {
                 _ => panic!("expected embedded value"),
             }
         );
-        assert_eq!(4, page.header().len());
+        assert_eq!(4, page.header().len.get());
 
         remove_at_leaf(&mut page, 2);
         assert_eq!(b"K_CCC", get_key_leaf(&page, 0));
@@ -1090,7 +1046,7 @@ mod tests {
                 _ => panic!("expected embedded value"),
             }
         );
-        assert_eq!(3, page.header().len());
+        assert_eq!(3, page.header().len.get());
 
         Ok(())
     }

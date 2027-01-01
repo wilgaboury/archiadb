@@ -142,28 +142,6 @@ impl<B: PageIo> Flux<B> {
         }
     }
 
-    // TODO: remove
-    // pub(crate) fn read_mem(&self, idx: u64) -> Option<FluxBuf<B>> {
-    //     match self.map.get(&idx) {
-    //         None => None,
-    //         Some(ptr) => {
-    //             let value = unsafe { &mut **ptr };
-
-    //             match &mut value.state {
-    //                 FluxMapValueState::None => {
-    //                     value.state = FluxMapValueState::Shared { count: 2 };
-    //                     Some(FluxBuf::Alloc(FluxBufAlloc { idx, ptr: *ptr }))
-    //                 }
-    //                 FluxMapValueState::Shared { count } => {
-    //                     *count += 1;
-    //                     Some(FluxBuf::Alloc(FluxBufAlloc { idx, ptr: *ptr }))
-    //                 }
-    //                 FluxMapValueState::Owned => panic!("cannot create immutable ref to owend page"),
-    //             }
-    //         }
-    //     }
-    // }
-
     pub(crate) async fn read_mut<F>(&mut self, idx: u64, alloc: F) -> Result<FluxBufMut<B>>
     where
         F: AsyncFnOnce() -> Result<PgIdx>,
@@ -207,37 +185,6 @@ impl<B: PageIo> Flux<B> {
         }
     }
 
-    // TODO: remove
-    // pub(crate) fn read_mem_mut<F>(&mut self, idx: u64) -> Option<FluxBufMut<B>>
-    // where
-    //     F: AsyncFnOnce() -> Result<PgIdx>,
-    // {
-    //     match self.map.get(&idx) {
-    //         None => None,
-    //         Some(ptr) => {
-    //             let value = unsafe { &mut **ptr };
-
-    //             match &mut value.state {
-    //                 FluxMapValueState::None => {
-    //                     value.state = FluxMapValueState::Owned;
-    //                     Some(FluxBufMut { idx, ptr: *ptr })
-    //                 }
-    //                 FluxMapValueState::Shared { count } => {
-    //                     if *count == 1 {
-    //                         value.state = FluxMapValueState::Owned;
-    //                         Some(FluxBufMut { idx, ptr: *ptr })
-    //                     } else {
-    //                         panic!("cannot create mutable ref to already shared page")
-    //                     }
-    //                 }
-    //                 FluxMapValueState::Owned => {
-    //                     panic!("cannot create mutable ref to already owned page")
-    //                 }
-    //             }
-    //         }
-    //     }
-    // }
-
     // TODO: implement separate flush and clear commads so that this structure can be flushed when transaction data takes up too much memory
 
     pub(crate) async fn flush_and_clear(&mut self) -> Result<()> {
@@ -246,8 +193,10 @@ impl<B: PageIo> Flux<B> {
             if let Some(buf) = Self::dealloc(v) {
                 futs.push(self.pio.write(k, buf));
             } else {
-                // NOTE: in future this could be replaced with buffer copy
-                panic!("could not take buffer for deallocation")
+                let buf = &unsafe { &*v }.buf;
+                let mut cp = self.pio.buf();
+                cp.as_mut().copy_from_slice(buf.as_ref());
+                futs.push(self.pio.write(k, cp));
             }
         }
 

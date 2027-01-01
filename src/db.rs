@@ -1,11 +1,9 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use anyhow::{Context, Ok, Result, anyhow, bail};
-use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
-    bll,
     bnode::{BNodeRootHeader, LeafValue},
     btree::{self, BTreeGetResult, UpsertValue},
     defer::{Defer, DeferGuard},
@@ -25,17 +23,8 @@ use crate::{
         collect_intermediary_decendants, from_bytes, from_bytes_mut, lca, order_front_back,
         read_root_w_retry,
     },
+    vll,
 };
-
-#[repr(u8)]
-#[derive(PartialEq, Eq, Debug, Clone, Copy, Serialize, Deserialize)]
-pub(crate) enum PageKind {
-    BTreeRoot = 0,
-    BTreeInner,
-    BTreeLeaf,
-    FreeList,
-    ValueList,
-}
 
 #[derive(Debug, Clone)]
 pub struct Db<B: PageIo> {
@@ -397,7 +386,7 @@ impl<'a, P: PageIo> Txn<'a, P> {
             }
             Some(BTreeGetResult::ValueLinkedList { pg_idx, len }) => {
                 let mut value_buf = vec![0u8; len as usize].into_boxed_slice();
-                bll::read(&self.flux, pg_idx, &mut value_buf).await?;
+                vll::read(&self.flux, pg_idx, &mut value_buf).await?;
                 Ok(Some(value_buf))
             }
             _ => Ok(None),

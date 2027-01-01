@@ -2,7 +2,7 @@ use anyhow::{Ok, Result, bail};
 
 use crate::{
     bnode::{
-        self, BNodeBuf, BNodeHeader, BNodeKind, BNodeRootHeader, LeafValue, LeafValueEncoded,
+        self, BNodeBuf, BNodeHeader, BNodeRootHeader, LeafValue, LeafValueEncoded,
         LeafValueGetResult, SearchResult, SlotDisk, get_key_inner, get_key_leaf, get_page_ptr,
         get_value_leaf, in_pg_len, in_pg_size_of, insert_at_inner, insert_at_leaf,
         insert_init_at_inner, remaining_bytes, remove_at_inner, remove_at_leaf, root_to_inner,
@@ -13,6 +13,7 @@ use crate::{
     flux::{Flux, FluxBuf, FluxBufMut},
     key::KeyBuf,
     lalloc::{LallocCtx, lalloc},
+    page::BNodeKind,
     pio::{PageIo, PageReadResultExt},
     trie::KeyTrieNodeChildren,
     uint::{InPgIdx, PgIdx, PgIdxDisk},
@@ -321,7 +322,7 @@ pub(crate) async fn get<B: PageIo>(
 
     let mut cur = {
         let search = search_inner(root, key);
-        let child_pg_idx = if root.header().len() > 0 {
+        let child_pg_idx = if root.header().len.get() > 0 {
             get_page_ptr(root, search.pg_idx())
         } else {
             bail!("empty root node")
@@ -344,7 +345,7 @@ pub(crate) async fn get<B: PageIo>(
             }
             BNodeKind::Root | BNodeKind::Inner => {
                 let search = search_inner(cur.as_ref(), key);
-                let child_pg_idx = if cur.as_ref().header().len() > 0 {
+                let child_pg_idx = if cur.as_ref().header().len.get() > 0 {
                     get_page_ptr(cur.as_ref(), search.pg_idx())
                 } else {
                     bail!("empty inner node")
@@ -393,7 +394,7 @@ where
 
     let (root_search, mut cur) = {
         let search = search_inner(root, key);
-        let child_pg_idx = if root.header().len() > 0 {
+        let child_pg_idx = if root.header().len.get() > 0 {
             get_page_ptr(root, search.pg_idx())
         } else {
             return Ok((SearchResult::Insert(0), Vec::new()));
@@ -412,7 +413,7 @@ where
             }
             BNodeKind::Root | BNodeKind::Inner => {
                 let search = search_inner(cur.as_ref(), key);
-                let child_pg_idx = if cur.as_ref().header().len() > 0 {
+                let child_pg_idx = if cur.as_ref().header().len.get() > 0 {
                     get_page_ptr(cur.as_ref(), search.pg_idx())
                 } else {
                     bail!("empty inner node")
@@ -465,7 +466,7 @@ pub(crate) async fn upsert<'a, 'b, B: PageIo>(
     // new btree, empty root node
     {
         let header = from_bytes_mut::<BNodeRootHeader>(root);
-        if header.node.len() == 0 {
+        if header.node.len.get() == 0 {
             let mut buf = flux.buf_mut(lalloc(ctx).await?);
             let header = from_bytes_mut::<BNodeHeader>(buf.as_mut());
             header.init(BNodeKind::Leaf);
@@ -517,7 +518,7 @@ async fn upsert_leaf<'a, 'b, B: PageIo>(
         remaining_bytes(fbuf.as_ref()) > in_pg_len(key) + value.len() + in_pg_size_of::<SlotDisk>();
     if can_insert {
         if let SearchResult::Exact(idx) = search
-            && fbuf.as_ref().header().len() > 0
+            && fbuf.as_ref().header().len.get() > 0
         {
             if let Some(txn_roots) = txn_roots {
                 free_at_leaf(fbuf.as_mut(), idx, txn_roots, flux, ctx).await?;
@@ -532,14 +533,14 @@ async fn upsert_leaf<'a, 'b, B: PageIo>(
 
         right.as_mut().header_mut().init(BNodeKind::Leaf);
 
-        let len = left.as_ref().header().len();
+        let len = left.as_ref().header().len.get();
         let start = len / 2;
         for idx in start..len {
             let key = get_key_leaf(left.as_ref(), idx);
             let value = get_value_leaf(left.as_ref(), idx).encode(left.as_ref());
             insert_at_leaf(right.as_mut(), idx - start, key, &value);
         }
-        left.as_mut().header_mut().set_len(start as u64);
+        left.as_mut().header_mut().len.set(start as u64);
 
         {
             let tmp_idx = search.idx();
@@ -649,7 +650,7 @@ async fn upsert_split_inner<'a, 'b, B: PageIo>(
 
     right.as_mut().header_mut().init(BNodeKind::Inner);
 
-    let keys_len = left.as_ref().header().len() - 1; // children
+    let keys_len = left.as_ref().header().len.get() - 1; // children
     let mid_key_idx = keys_len / 2;
     for idx in (mid_key_idx + 1)..keys_len {
         let key = get_key_inner(left.as_ref(), idx);
@@ -666,7 +667,7 @@ async fn upsert_split_inner<'a, 'b, B: PageIo>(
     let key = get_key_inner(left.as_ref(), mid_key_idx)
         .to_vec()
         .into_boxed_slice();
-    left.as_mut().header_mut().set_len(mid_key_idx + 1);
+    left.as_mut().header_mut().len.set(mid_key_idx + 1);
 
     {
         let left_len = mid_key_idx + 1;
@@ -779,7 +780,7 @@ pub(crate) async fn delete<'a, 'b, B: PageIo>(
     free_at_leaf(leaf_buf.as_mut(), leaf_search.idx(), txn_roots, flux, ctx).await?;
     remove_at_leaf(leaf_buf.as_mut(), leaf_search.idx());
 
-    let mut maybe_pg = if leaf_buf.as_ref().header().len() == 0 {
+    let mut maybe_pg = if leaf_buf.as_ref().header().len.get() == 0 {
         flux.free(leaf_buf.idx(), ctx);
         None
     } else {
@@ -798,7 +799,7 @@ pub(crate) async fn delete<'a, 'b, B: PageIo>(
             return Ok(());
         } else {
             remove_at_inner(buf.as_mut(), search.pg_idx());
-            maybe_pg = if buf.as_ref().header().len() == 0 {
+            maybe_pg = if buf.as_ref().header().len.get() == 0 {
                 flux.free(buf.idx(), ctx);
                 None
             } else {
@@ -828,11 +829,7 @@ mod tests {
     use rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
 
     use crate::{
-        bnode::{
-            self, BNodeHeader,
-            BNodeKind::{self},
-            BNodeRootHeader, LeafValue, LeafValueEncoded,
-        },
+        bnode::{self, BNodeHeader, BNodeRootHeader, LeafValue, LeafValueEncoded},
         btree::{
             BTreeGetResult, Scan, ScanBoundry, ScanDirection, ScanRange, UpsertValue, delete, get,
             upsert,
@@ -840,6 +837,7 @@ mod tests {
         defer::Defer,
         flux::Flux,
         key::KeyBuf,
+        page::BNodeKind,
         pio::{PageIo, PageIoMemory, PageIoRapidHashV3},
         test::{commit_btree_root_w_lalloc, init_basic_mem_db, shuffle, validate_reachability_db},
         trie::KeyTrieNodeChildren,
@@ -864,7 +862,7 @@ mod tests {
         let mut p2 = pio.buf();
         from_bytes_mut::<BNodeHeader>(&mut p2).init(BNodeKind::Inner);
         bnode::insert_at_inner(&mut p2, 0, 4, b"d", 5);
-        assert_eq!(from_bytes_mut::<BNodeHeader>(&mut p2).len(), 2);
+        assert_eq!(from_bytes_mut::<BNodeHeader>(&mut p2).len.get(), 2);
         pio.write(2, p2).await?;
 
         let mut p3 = pio.buf();

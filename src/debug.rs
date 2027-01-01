@@ -5,12 +5,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     bnode::{
-        self, BNodeKind, BNodeRootHeader, get_key_inner, get_key_leaf, get_page_ptr,
-        get_value_leaf, in_pg_len, in_pg_size_of, read_slot, slots_len,
+        self, BNodeRootHeader, get_key_inner, get_key_leaf, get_page_ptr, get_value_leaf,
+        in_pg_len, in_pg_size_of, read_slot, slots_len,
     },
     flux::Flux,
     lalloc::Arena,
     meta::{FmtVer, MagicType},
+    page::BNodeKind,
     pio::PageIo,
     uint::{InPgIdx, PgIdx, PgIdxDisk},
     util::from_bytes,
@@ -29,7 +30,7 @@ enum BlockKind {
 
 impl BlockKind {
     pub(crate) fn bnode_from(buf: &[u8]) -> Self {
-        let kind = from_bytes::<bnode::BNodeKind>(buf);
+        let kind = from_bytes::<BNodeKind>(buf);
         match *kind {
             BNodeKind::Root => BlockKind::Root(BNodeRoot::from(buf)),
             BNodeKind::Inner => BlockKind::Inner(BNodeInner::from(buf)),
@@ -151,7 +152,7 @@ impl From<&[u8]> for BNodeHeader {
         let buf_head = from_bytes::<bnode::BNodeHeader>(buf);
         Self {
             kind: buf_head.kind,
-            len: buf_head.len(),
+            len: buf_head.len.get(),
         }
     }
 }

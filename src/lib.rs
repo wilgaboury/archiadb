@@ -2,7 +2,6 @@
 #![allow(dead_code)]
 #![feature(rustc_private)]
 
-pub mod bll;
 pub mod bnode;
 pub mod btree;
 pub mod db;
@@ -16,6 +15,7 @@ pub mod key;
 pub mod lalloc;
 pub mod lock;
 pub mod meta;
+pub mod page;
 pub mod pio;
 pub mod replicate;
 pub mod trie;
@@ -23,6 +23,7 @@ pub mod uint;
 pub mod uring;
 pub mod util;
 pub mod visit;
+pub mod vll;
 
 #[coverage(off)]
 #[cfg(test)]

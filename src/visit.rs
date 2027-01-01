@@ -1,14 +1,13 @@
 use anyhow::Result;
 
 use crate::{
-    bnode::{
-        BNodeHeader, BNodeKind, BNodeRootHeader, get_page_ptr, get_value_leaf, in_pg_len,
-        in_pg_size_of,
-    },
+    bnode::{BNodeHeader, BNodeRootHeader, get_page_ptr, get_value_leaf},
     lalloc::{FreeListHeader, idxs_per_fl_page, read_fl_idx},
     meta::Meta,
-    uint::{PgIdx, PgIdxDisk},
-    util::{ChecksumDisk, btree_header_version, from_bytes, meta_header_version, order_front_back},
+    page::BNodeKind,
+    uint::PgIdx,
+    util::{btree_header_version, from_bytes, meta_header_version, order_front_back},
+    vll::VllHeader,
 };
 
 #[repr(u8)]
@@ -218,10 +217,6 @@ where
                         // no-op
                     }
                     crate::bnode::LeafValueGetResult::ValueLinkedList { mut pg_idx, .. } => {
-                        let chunk_size = (in_pg_len(buf.as_ref())
-                            - in_pg_size_of::<PgIdxDisk>()
-                            - in_pg_size_of::<ChecksumDisk>())
-                            as usize;
                         while pg_idx != 0 {
                             callback(
                                 PageVisitData::Full {
@@ -232,7 +227,7 @@ where
                                 user_data,
                             );
                             let buf = read(pg_idx, user_data).await?;
-                            pg_idx = from_bytes::<PgIdxDisk>(&buf.as_ref()[chunk_size..]).get();
+                            pg_idx = from_bytes::<VllHeader>(buf.as_ref()).next.get();
                         }
                     }
                 }

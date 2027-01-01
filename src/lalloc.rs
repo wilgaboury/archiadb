@@ -11,6 +11,7 @@ use crate::{
     galloc::{Galloc, GallocCtx, galloc},
     key::KeyPathBuf,
     meta::MetaHandler,
+    page::PageKind,
     pio::{PageIo, PageReadResultExt, WriteOptions},
     uint::{InPgIdx, PgIdx, PgIdxDisk},
     util::{ChecksumDisk, from_bytes, from_bytes_mut},
@@ -26,7 +27,15 @@ const MAX_ARENA_EXP: u64 = 18;
 
 #[repr(C, packed)]
 pub(crate) struct FreeListHeader {
+    pub(crate) kind: PageKind,
     pub(crate) next: PgIdxDisk,
+}
+
+impl FreeListHeader {
+    pub(crate) fn init(&mut self, next: PgIdx) {
+        self.kind = PageKind::FreeList;
+        self.next.set(next);
+    }
 }
 
 pub(crate) fn read_fl_idx(buf: &[u8], idx: InPgIdx) -> PgIdx {
@@ -189,9 +198,7 @@ pub(crate) async fn write_fl<'a, 'd, B: PageIo>(
     while !ctx.root.lalloc.deferred.is_empty() || !ctx.root.lalloc.free.is_empty() {
         let n_pg_idx = lalloc_from_dirty_or_arena(ctx).await?;
         let mut buf = flux.buf_mut(n_pg_idx);
-        from_bytes_mut::<FreeListHeader>(buf.as_mut())
-            .next
-            .set(next);
+        from_bytes_mut::<FreeListHeader>(buf.as_mut()).init(next);
 
         let mut i = 0;
         let idxs_per = idxs_per_fl_page(ctx.pio.page_size());
@@ -391,9 +398,7 @@ pub(crate) async fn encode_arena_and_sync<B: PageIo>(
     let mut next = header.free.get();
     while encode_idx < arena.next {
         let mut fl_buf = pio.buf();
-        from_bytes_mut::<FreeListHeader>(fl_buf.as_mut())
-            .next
-            .set(next);
+        from_bytes_mut::<FreeListHeader>(fl_buf.as_mut()).init(next);
 
         let mut i = 0;
         while i < idxs_per && encode_idx < arena.next {

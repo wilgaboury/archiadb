@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 use crate::{
     const_assert,
     file::DbFile,
+    page::PageKind,
     pio::{PageIo, PageReadResultExt, WriteOptions},
     replicate::Replicas,
     uint::{InPgIdxDisk, PgIdx, PgIdxDisk, U16, U64, U128},
@@ -16,8 +17,9 @@ use crate::{
 
 pub(crate) type MagicType = u128;
 pub(crate) type MagicTypeDisk = U128;
-/// Random GUID with the last byte set to 255, to signify meta block
-pub(crate) const MAGIC: MagicType = 0xa90e_3b4b_1b08_3349_9933_888e_3933_afff;
+/// Random GUID with the last byte set to 255, to signify meta block (little endian)
+pub(crate) const MAGIC: MagicType =
+    0xa90e_3b4b_1b08_3349_9933_888e_3933_afff | PageKind::Meta as u128;
 pub(crate) const NUM_HEADER_PAGES: u64 = 2;
 
 #[repr(u16)]
